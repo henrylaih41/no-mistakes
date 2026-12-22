@@ -46,7 +46,7 @@ func (s *CustomGateStep) runFixTurn(sctx *pipeline.StepContext) (string, error) 
 		return "", nil
 	}
 	baseBranch := effectivePRBaseBranch(sctx)
-	baseSHA, err := resolveBranchBaseSHA(sctx.Ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, _, err := resolveBranchBaseSHA(sctx.Ctx, sctx, baseBranch)
 	if err != nil {
 		return "", err
 	}

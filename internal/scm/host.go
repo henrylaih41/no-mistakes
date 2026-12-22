@@ -405,17 +405,6 @@ type PRBaseBranchReader interface {
 	GetPRBaseBranch(ctx context.Context, pr *PR) (string, error)
 }
 
-// PRBaseRetargeter is implemented by providers that can change an existing
-// PR's target branch. The PR step uses it when a per-run --base-branch override
-// disagrees with the live forge base of an already-open PR. A host that does
-// not implement this, including when the live base is unread, must fail closed
-// rather than rewrite title and body against a base it did not move. A
-// repo-config pr.base_branch change still does not retarget; that path updates
-// title and body only so a still-open PR is not orphaned behind a duplicate.
-type PRBaseRetargeter interface {
-	SetPRBaseBranch(ctx context.Context, pr *PR, baseBranch string) error
-}
-
 // PRTitleResolver is implemented by providers whose update writes a different
 // title than the one requested (GitLab keeps a draft MR a draft). It returns
 // the title the provider publishes when requested replaces existing.

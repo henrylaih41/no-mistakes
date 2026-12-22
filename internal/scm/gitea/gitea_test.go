@@ -377,43 +377,6 @@ func TestUpdatePRFallsBackToNumberFromURL(t *testing.T) {
 	}
 }
 
-func TestSetPRBaseBranchPatchesPullViaTeaAPI(t *testing.T) {
-	t.Parallel()
-
-	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
-		"tea api --login work --method PATCH --field base=epic/feature /repos/owner/repo/pulls/7": {
-			stdout: `{"index":7,"base":{"ref":"epic/feature"}}`,
-		},
-	}), nil, "gitea.example.com", "work", "owner/repo")
-
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{Number: "7"}, "epic/feature"); err != nil {
-		t.Fatalf("SetPRBaseBranch() error = %v", err)
-	}
-}
-
-func TestSetPRBaseBranchFallsBackToNumberFromURL(t *testing.T) {
-	t.Parallel()
-
-	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
-		"tea api --login work --method PATCH --field base=epic/feature /repos/owner/repo/pulls/7": {
-			stdout: `{"index":7}`,
-		},
-	}), nil, "gitea.example.com", "work", "owner/repo")
-
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{URL: "https://gitea.example.com/owner/repo/pulls/7"}, "epic/feature"); err != nil {
-		t.Fatalf("SetPRBaseBranch() error = %v", err)
-	}
-}
-
-func TestSetPRBaseBranchFailsClosedWithoutIdentity(t *testing.T) {
-	t.Parallel()
-
-	host := New(giteaTestCmdFactory(nil), nil, "gitea.example.com", "work", "owner/repo")
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{}, "epic/feature"); err == nil {
-		t.Fatal("SetPRBaseBranch() with no PR identity: expected error, got nil")
-	}
-}
-
 func TestGetPRStateReportsMergedBeforeClosed(t *testing.T) {
 	t.Parallel()
 
@@ -457,13 +420,17 @@ func TestGetPRStateReportsOpen(t *testing.T) {
 
 	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
 		"tea pulls 7 --repo owner/repo --login work --output json": {
-			stdout: `{"index":7,"state":"open","hasMerged":false}`,
+			stdout: `{"index":7,"state":"open","hasMerged":false,"base":"integration"}`,
 		},
 	}), nil, "gitea.example.com", "work", "owner/repo")
 
-	state, err := host.GetPRState(context.Background(), &scm.PR{Number: "7"})
+	pr := &scm.PR{Number: "7"}
+	state, err := host.GetPRState(context.Background(), pr)
 	if err != nil {
 		t.Fatalf("GetPRState() error = %v", err)
+	}
+	if pr.BaseBranch != "integration" {
+		t.Fatalf("base = %q, want integration", pr.BaseBranch)
 	}
 	if state != scm.PRStateOpen {
 		t.Fatalf("GetPRState() = %q, want %q", state, scm.PRStateOpen)

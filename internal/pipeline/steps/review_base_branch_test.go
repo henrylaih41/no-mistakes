@@ -1,13 +1,13 @@
 package steps
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 )
 
 // The integration branch already has the template's first change. Only the
@@ -38,11 +38,7 @@ func TestReviewStep_ScopesAgainstPRBase(t *testing.T) {
 			}
 			findings := cleanReviewFindings()
 			findings.ReviewedPaths = wantPaths
-			raw, err := json.Marshal(findings)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ag := newStaticReviewAgent(string(raw))
+			ag := newStaticReviewAgent(findingsJSON(t, findings))
 			// A repeat submission has no push delta. Review must still cover
 			// the full change against the chosen branch.
 			sctx := newTestContextWithDBRecords(t, ag, dir, head, head, config.Commands{})
@@ -57,6 +53,9 @@ func TestReviewStep_ScopesAgainstPRBase(t *testing.T) {
 			}
 			if got := slices.Sorted(slices.Values(out.ReviewablePaths)); !slices.Equal(got, wantPaths) || out.NeedsApproval {
 				t.Fatalf("reviewable paths = %v, needs approval = %t, want %v with full coverage", got, out.NeedsApproval, wantPaths)
+			}
+			if out.ReviewBase.Branch != tc.wantBranch || out.ReviewBase.SHA != wantBase {
+				t.Fatalf("review base = %+v, want %s at %s", out.ReviewBase, tc.wantBranch, wantBase)
 			}
 			prompt := lastReviewPrompt(t, ag)
 			scope := fmt.Sprintf("branch changes between %s and %s", wantBase, head)
@@ -78,5 +77,71 @@ func TestReviewStep_StopsWhenPRBaseDisappears(t *testing.T) {
 	_, err := (&ReviewStep{}).Execute(sctx)
 	if err == nil || !strings.Contains(err.Error(), target) || len(ag.calls) != 0 {
 		t.Fatalf("expected a fetch error for %q before review, got %v and %d calls", target, err, len(ag.calls))
+	}
+}
+
+func integrationAfterRebase(t *testing.T, ag *mockAgent) (mergeFixture, *pipeline.StepContext) {
+	t.Helper()
+	f := newMergeFixture(t, false)
+	gitCmd(t, f.upstream, "update-ref", "refs/heads/integration", f.baseSHA)
+	sctx := newTestContextWithDBRecords(t, ag, f.dir, f.headSHA, f.headSHA, config.Commands{})
+	sctx.Repo.UpstreamURL = f.upstream
+	sctx.Run.Branch = "refs/heads/integration"
+	sctx.Config.PR.BaseBranch = "integration"
+	out, err := (&RebaseStep{}).Execute(sctx)
+	if err != nil || out.NeedsApproval || out.SkipRemaining {
+		t.Fatalf("expected rebase to proceed to review, got %+v, %v", out, err)
+	}
+	return f, sctx
+}
+
+func TestReviewStep_PRBaseFetchPreservesPushLease(t *testing.T) {
+	t.Parallel()
+	findings := cleanReviewFindings()
+	findings.ReviewedPaths = []string{"feature.txt"}
+	f, sctx := integrationAfterRebase(t, newStaticReviewAgent(findingsJSON(t, findings)))
+	advanced := gitCmd(t, f.upstream, "commit-tree", "main^{tree}", "-p", f.baseSHA, "-m", "other contributor")
+	gitCmd(t, f.upstream, "update-ref", sctx.Run.Branch, advanced, f.baseSHA)
+
+	out, err := (&ReviewStep{}).Execute(sctx)
+	if err != nil || out.NeedsApproval || !slices.Equal(out.ReviewablePaths, findings.ReviewedPaths) {
+		t.Fatalf("review of feature change = %+v, %v", out, err)
+	}
+	if got := gitCmd(t, f.dir, "rev-parse", "refs/remotes/origin/integration"); got != f.baseSHA {
+		t.Fatalf("review moved the push lease from %s to %s", f.baseSHA, got)
+	}
+	if refs := gitCmd(t, f.dir, "for-each-ref", "refs/no-mistakes/fetch"); refs != "" {
+		t.Fatalf("review left comparison refs: %s", refs)
+	}
+	recordReviewApproval(t, sctx, f.headSHA)
+	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "refusing to force-push") {
+		t.Fatalf("expected refusal to discard the new integration commit, got %v", err)
+	}
+	if got := gitCmd(t, f.upstream, "rev-parse", sctx.Run.Branch); got != advanced {
+		t.Fatalf("remote integration = %s, want %s", got, advanced)
+	}
+}
+
+func TestReviewStep_StopsWhenPRBaseHasUnrelatedHistory(t *testing.T) {
+	t.Parallel()
+	for _, stale := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staleLocal=%t", stale), func(t *testing.T) {
+			ag := newStaticReviewAgent("")
+			f, sctx := integrationAfterRebase(t, ag)
+			if stale {
+				gitCmd(t, f.dir, "branch", "integration", f.headSHA)
+			}
+			unrelated := gitCmd(t, f.upstream, "commit-tree", "main^{tree}", "-m", "replacement history")
+			gitCmd(t, f.upstream, "update-ref", sctx.Run.Branch, unrelated, f.baseSHA)
+
+			gate := &CustomGateStep{Gate: config.Gate{Name: "check", Command: "true"}}
+			for _, step := range []pipeline.Step{&ReviewStep{}, &TestStep{}, &DocumentStep{}, &LintStep{}, gate, &RebaseStep{}} {
+				sctx.Fixing = step == gate
+				out, err := step.Execute(sctx)
+				if err == nil || !strings.Contains(err.Error(), "merge base") || !strings.Contains(err.Error(), "integration") || len(ag.calls) != 0 {
+					t.Fatalf("%s must refuse unrelated history before approval, got %+v, %v, %d agent calls", step.Name(), out, err, len(ag.calls))
+				}
+			}
+		})
 	}
 }

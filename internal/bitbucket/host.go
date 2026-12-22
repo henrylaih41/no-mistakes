@@ -82,6 +82,9 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if got == nil {
 		return "", nil
 	}
+	if pr.BaseBranch == "" {
+		pr.BaseBranch = got.BaseBranch
+	}
 	return normalizePRState(got.State), nil
 }
 
@@ -226,8 +229,9 @@ func (h *Host) toPR(pr *PullRequest) *scm.PR {
 		return nil
 	}
 	return &scm.PR{
-		Number: strconv.Itoa(pr.ID),
-		URL:    prURL(h.repo, pr.ID, pr.URL),
+		Number:     strconv.Itoa(pr.ID),
+		URL:        prURL(h.repo, pr.ID, pr.URL),
+		BaseBranch: pr.BaseBranch,
 	}
 }
 

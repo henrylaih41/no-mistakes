@@ -558,7 +558,7 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 	dir, baseSHA, priorHead := setupGitRepo(t)
 	gitCmd(t, dir, "remote", "add", "origin", upstream)
 	gitCmd(t, dir, "push", "origin", "main")
-	gitCmd(t, dir, "push", "origin", "feature")
+	gitCmd(t, dir, "push", "origin", "feature", "feature:integration")
 
 	priorAttestedBody := compliantPipelineBody(t, priorHead)
 
@@ -570,17 +570,31 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 	newHead := gitCmd(t, dir, "rev-parse", "HEAD")
 
 	prURL := "https://github.com/test/repo/pull/42"
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, newHead, config.Commands{})
+	findings := cleanReviewFindings()
+	findings.ReviewedPaths = []string{"new-work.txt"}
+	sctx := newTestContextWithDBRecords(t, newStaticReviewAgent(findingsJSON(t, findings)), dir, baseSHA, newHead, config.Commands{})
+	sctx.Config.PR.BaseBranch = "integration"
+	review, err := (&ReviewStep{}).Execute(sctx)
+	if err != nil || review.NeedsApproval || review.ReviewBase.SHA != priorHead {
+		t.Fatalf("review against integration = %+v, %v", review, err)
+	}
 	sctx.Repo.UpstreamURL = "https://github.com/test/repo"
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Run.PRURL = &prURL
 	setupGateMirror(t, sctx)
-	recordReviewApproval(t, sctx, newHead)
+	recordReviewApproval(t, sctx, review.ReviewApprovedHeadSHA)
 
 	for _, name := range []types.StepName{types.StepReview, types.StepTest, types.StepDocument} {
 		sr, err := sctx.DB.InsertStepResult(sctx.Run.ID, name)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if name == types.StepReview {
+			if _, err := sctx.DB.InsertRound(db.StepRound{
+				StepResultID: sr.ID, Round: 1, Trigger: "initial", ReviewedHeadSHA: &review.ReviewApprovedHeadSHA, ReviewBase: review.ReviewBase,
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := sctx.DB.UpdateStepStatus(sr.ID, types.StepStatusCompleted); err != nil {
 			t.Fatal(err)
@@ -592,14 +606,30 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 		t.Fatal(err)
 	}
 	logFile := filepath.Join(t.TempDir(), "gh.log")
-	env := fakeCIGH(t, "OPEN", `[]`)
-	sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+	sctx.Config.PR.BaseBranch = "main"
+	env := append(fakeCIGH(t, "OPEN", `[]`),
 		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
 		"FAKE_CLI_PR_TITLE=fix: existing pr",
 		"FAKE_CLI_LOG="+logFile,
 	)
 
+	sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`)
+	_, err = (&PushStep{}).Execute(sctx)
+	if err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "no-mistakes rerun --base-branch 'main'") {
+		t.Fatalf("expected refusal for a PR targeting main after review against integration, got %v", err)
+	}
+	assertNoPRWrite(t, logFile)
+	if body, err := os.ReadFile(bodyFile); err != nil || string(body) != priorAttestedBody {
+		t.Fatalf("prior attestation changed on refusal: %s, %v", body, err)
+	}
+	if got := gitCmd(t, upstream, "rev-parse", "refs/heads/feature"); got != priorHead {
+		t.Fatalf("mismatch pushed %s, want unchanged %s", got, priorHead)
+	}
+	if run, err := sctx.DB.GetRun(sctx.Run.ID); err != nil || run.LastPushedSHA != nil {
+		t.Fatalf("publication was recorded on refusal: %+v, %v", run, err)
+	}
+
+	sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration"}]`)
 	if _, err := (&PushStep{}).Execute(sctx); err != nil {
 		t.Fatalf("push step failed: %v", err)
 	}
@@ -933,6 +963,15 @@ func TestPushStep_SkipsGhOnBaseBranch(t *testing.T) {
 	setupGateMirror(t, sctx)
 	recordReviewApproval(t, sctx, headSHA)
 
+	sctx.Run.PRURL = strptr("https://github.com/test/repo/pull/42")
+	sctx.Env = append(fakeCIGH(t, "OPEN", `[]`), "FAKE_CLI_PR_BASE=integration")
+	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "rerun --base-branch 'integration'") {
+		t.Fatalf("expected refusal for saved PR against integration, got %v", err)
+	}
+	if got := gitCmd(t, upstream, "rev-parse", "main"); got != baseSHA {
+		t.Fatalf("mismatch pushed %s, want unchanged %s", got, baseSHA)
+	}
+	sctx.Run.PRURL = nil
 	logFile := filepath.Join(t.TempDir(), "gh.log")
 	sctx.Env = append(fakeCIGH(t, "OPEN", `[]`), "FAKE_CLI_LOG="+logFile)
 

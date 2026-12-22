@@ -112,6 +112,16 @@ func TestRunUpstreamFetchUsesRefreshedRegistration(t *testing.T) {
 	gitCmd(t, workDir, "clone", staleUpstream, ".")
 	sctx := minimalStepContext(t, workDir, refreshedUpstream)
 	sctx.Repo.URLsVerified = true
+	sctx.Repo.ForkURL = staleUpstream
+	gitCmd(t, workDir, "checkout", "main")
+	staleTip := gitCmd(t, workDir, "rev-parse", "origin/main")
+	base, comparisonTip, err := resolveBranchBaseSHA(context.Background(), sctx, "main")
+	if err != nil || base != staleTip || comparisonTip != refreshedTip {
+		t.Fatalf("fork comparison = %q at %q, %v, want %q at %q", base, comparisonTip, err, staleTip, refreshedTip)
+	}
+	if got := gitCmd(t, workDir, "rev-parse", "origin/main"); got != staleTip {
+		t.Fatalf("comparison changed origin/main from %q to %q", staleTip, got)
+	}
 
 	tip, resolved := resolveRunDefaultBranchTip(context.Background(), sctx, "", "main")
 	if !resolved {
@@ -211,7 +221,7 @@ func TestResolveBranchBaseSHA_FetchesFreshBaseTipBeforeMergeBase(t *testing.T) {
 	}
 
 	sctx := minimalStepContext(t, workDir, upstream)
-	got, err := resolveBranchBaseSHA(context.Background(), sctx, "", "main")
+	got, _, err := resolveBranchBaseSHA(context.Background(), sctx, "main")
 	if err != nil {
 		t.Fatalf("resolveBranchBaseSHA returned unexpected error: %v", err)
 	}
@@ -273,7 +283,7 @@ func TestResolveBranchBaseSHA_FetchFailureIsRefusedNotStaleFallback(t *testing.T
 	// the base-branch fetch actually fails.
 	sctx.Repo.URLsVerified = true
 
-	got, err := resolveBranchBaseSHA(context.Background(), sctx, "", "main")
+	got, _, err := resolveBranchBaseSHA(context.Background(), sctx, "main")
 	if err == nil {
 		t.Fatalf("resolveBranchBaseSHA succeeded with base %q, want an error surfacing the fetch failure", got)
 	}

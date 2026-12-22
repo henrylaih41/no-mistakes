@@ -91,7 +91,7 @@ func (s *DocumentStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcom
 	}
 	ctx := sctx.Ctx
 	baseBranch := effectivePRBaseBranch(sctx)
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, _, err := resolveBranchBaseSHA(ctx, sctx, baseBranch)
 	if err != nil {
 		return nil, err
 	}

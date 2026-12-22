@@ -53,7 +53,7 @@ func TestFindPRWithEmptyBaseMatchesAnyBase(t *testing.T) {
 	t.Parallel()
 	r := &fakeRecorder{responses: []fakeResponse{{stdout: `{"found":true,"pull_request":` + pullJSON("open", false, testHeadSHA) + `,"search_info":{"complete":true,"pages":1,"fetched":1,"total":1}}`}}}
 	pr, err := newTestHost(r).FindPR(context.Background(), "feature/forgejo", "")
-	if err != nil || pr == nil {
+	if err != nil || pr == nil || pr.BaseBranch != "main" {
 		t.Fatalf("branch-only lookup: %+v %v", pr, err)
 	}
 	for _, arg := range r.calls[0].args {

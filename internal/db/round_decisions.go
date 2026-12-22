@@ -43,7 +43,7 @@ func (d *DB) GetBranchDecisionRounds(repoID, branch, excludeRunID string, limit 
 	queryLimit := limit + 1
 	rows, err := d.sql.Query(
 		`SELECT sr.id, sr.step_result_id, sr.round, sr.trigger_type, sr.findings_json,
-		        sr.reviewed_head_sha, sr.starting_head_sha, sr.trusted_config_sha,
+		        sr.reviewed_head_sha, sr.review_base_branch, sr.review_base_sha, sr.starting_head_sha, sr.trusted_config_sha,
 		        sr.global_config_yaml, sr.repo_config_yaml, sr.user_findings_json,
 		        sr.selected_finding_ids, sr.selection_source, sr.fix_summary,
 		        sr.duration_ms, sr.created_at,
@@ -71,7 +71,7 @@ func (d *DB) GetBranchDecisionRounds(repoID, branch, excludeRunID string, limit 
 		entry := &BranchDecisionRound{Round: r}
 		if err := rows.Scan(
 			&r.ID, &r.StepResultID, &r.Round, &r.Trigger, &r.FindingsJSON,
-			&r.ReviewedHeadSHA, &r.StartingHeadSHA, &r.TrustedConfigSHA,
+			&r.ReviewedHeadSHA, &r.ReviewBase.Branch, &r.ReviewBase.SHA, &r.StartingHeadSHA, &r.TrustedConfigSHA,
 			&r.GlobalConfigYAML, &r.RepoConfigYAML, &r.UserFindingsJSON,
 			&r.SelectedFindingIDs, &r.SelectionSource, &r.FixSummary,
 			&r.DurationMS, &r.CreatedAt,

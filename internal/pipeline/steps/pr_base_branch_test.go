@@ -113,122 +113,34 @@ func TestPRStep_PerRunBaseBranchOverridesRepoConfig(t *testing.T) {
 	}
 }
 
-func TestPRStep_RetargetsExistingPRWhenPerRunBaseDiffers(t *testing.T) {
+func TestPRStep_RefusesMismatchedOverrideWithoutRetargeting(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
-	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "develop")
+	owned := "https://github.com/test/repo/pull/42"
+	env, logFile := fakeGHWithBase(t, owned, "develop")
 
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
-	runBase := "epic/feature"
-	sctx.Run.PRBaseBranch = &runBase
-	owned := "https://github.com/test/repo/pull/42"
+	sctx.Run.PRBaseBranch = strptr("epic/feature")
 	sctx.Run.PRURL = &owned
 
-	if _, err := (&PRStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
+	_, err := (&PRStep{}).Execute(sctx)
+	if err == nil || !strings.Contains(err.Error(), "epic/feature") || !strings.Contains(err.Error(), "no-mistakes rerun --base-branch 'develop'") {
+		t.Fatalf("expected rerun guidance for the live PR, got %v", err)
 	}
+	assertNoPRWrite(t, logFile)
+}
 
+func assertNoPRWrite(t *testing.T, logFile string) {
+	t.Helper()
 	logData, err := os.ReadFile(logFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ghLog := string(logData)
-	if strings.Contains(ghLog, "pr create") {
-		t.Fatalf("expected existing PR to be retargeted, not duplicated, got:\n%s", ghLog)
-	}
-	if !strings.Contains(ghLog, "pr edit") {
-		t.Fatalf("expected gh pr edit, got:\n%s", ghLog)
-	}
-	if !strings.Contains(ghLog, "pr edit 42 --repo test/repo --base epic/feature") && !strings.Contains(ghLog, "--base epic/feature") {
-		t.Fatalf("expected retarget --base epic/feature, got:\n%s", ghLog)
-	}
-}
-
-func TestPRStep_RepoConfigChangeDoesNotRetargetExistingPR(t *testing.T) {
-	t.Parallel()
-	dir, baseSHA, headSHA := setupGitRepo(t)
-	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "develop")
-
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Env = env
-	sctx.Config.PR.BaseBranch = "main"
-
-	if _, err := (&PRStep{}).Execute(sctx); err != nil {
-		t.Fatal(err)
-	}
-
-	logData, err := os.ReadFile(logFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(logData), "--base main") {
-		t.Fatalf("repo-config pr.base_branch must not retarget an existing PR, got:\n%s", logData)
-	}
-}
-
-func TestRetargetExistingPRIfNeeded_MismatchedIdentityFailsClosed(t *testing.T) {
-	t.Parallel()
-	owned := "https://github.com/test/repo/pull/42"
-	sctx := &pipeline.StepContext{Ctx: context.Background(), Run: &db.Run{PRURL: &owned}, Log: func(string) {}}
-	host := &recordingRetargetHost{}
-	discovered := &scm.PR{
-		Number:     "99",
-		URL:        "https://github.com/test/repo/pull/99",
-		BaseBranch: "develop",
-	}
-
-	err := retargetExistingPRIfNeeded(sctx, host, discovered, "epic/feature")
-	if err == nil {
-		t.Fatal("expected error when discovered PR is not the run's persisted PR")
-	}
-	if host.calls != 0 {
-		t.Fatalf("retargeted %s to %s; a mismatched pull request must not be moved", describePR(host.pr), host.base)
-	}
-	if !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("error = %v, want identity mismatch", err)
-	}
-}
-
-func TestRetargetExistingPRIfNeeded_MissingIdentityFailsClosed(t *testing.T) {
-	t.Parallel()
-	sctx := &pipeline.StepContext{Run: &db.Run{}, Log: func(string) {}}
-	host := &recordingRetargetHost{}
-	discovered := &scm.PR{
-		Number:     "99",
-		URL:        "https://github.com/test/repo/pull/99",
-		BaseBranch: "develop",
-	}
-
-	err := retargetExistingPRIfNeeded(sctx, host, discovered, "epic/feature")
-	if err == nil {
-		t.Fatal("expected error when the run has no persisted PR identity")
-	}
-	if host.calls != 0 {
-		t.Fatalf("retargeted %s to %s; an unproven pull request must not be moved", describePR(host.pr), host.base)
-	}
-	if !strings.Contains(err.Error(), "no persisted PR identity") {
-		t.Fatalf("error = %v, want missing identity", err)
-	}
-}
-
-func TestRetargetExistingPRIfNeeded_MatchingIdentityRetargets(t *testing.T) {
-	t.Parallel()
-	owned := "https://github.com/test/repo/pull/42"
-	sctx := &pipeline.StepContext{Ctx: context.Background(), Run: &db.Run{PRURL: &owned}, Log: func(string) {}}
-	host := &recordingRetargetHost{}
-	existing := &scm.PR{
-		Number:     "42",
-		URL:        owned,
-		BaseBranch: "develop",
-	}
-
-	if err := retargetExistingPRIfNeeded(sctx, host, existing, "epic/feature"); err != nil {
-		t.Fatal(err)
-	}
-	if host.calls != 1 || host.base != "epic/feature" {
-		t.Fatalf("retargets = %d base %q, want 1 call to epic/feature", host.calls, host.base)
+	log := string(logData)
+	if !strings.Contains(log, "pr list --head feature ") || strings.Contains(log, "pr edit") || strings.Contains(log, "pr create") {
+		t.Fatalf("expected branch lookup without edits or creation, got:\n%s", log)
 	}
 }
 
@@ -236,7 +148,8 @@ func TestPRStep_PrefersPersistedPRWhenFindPRReturnsSibling(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
-	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/99", "develop")
+	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/99", "epic/feature")
+	env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"develop"}]`)
 
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
@@ -270,9 +183,9 @@ func TestBindExistingPR_PrefersPersistedURLOverSibling(t *testing.T) {
 	owned := "https://github.com/test/repo/pull/42"
 	sctx := &pipeline.StepContext{Ctx: context.Background(), Run: &db.Run{PRURL: &owned}, Log: func(string) {}}
 	sibling := &scm.PR{Number: "99", URL: "https://github.com/test/repo/pull/99", BaseBranch: "develop"}
-	host := &recordingRetargetHost{state: scm.PRStateOpen}
+	host := &prStateHost{state: scm.PRStateOpen}
 
-	got, err := bindExistingPR(context.Background(), sctx, host, sibling)
+	got, err := bindExistingPR(context.Background(), sctx, host, sibling, "main")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +200,7 @@ func TestBindExistingPR_PrefersPersistedURLOverSibling(t *testing.T) {
 	}
 }
 
-func TestPRStep_StaleIdentityRefusesRetargetOfEitherPR(t *testing.T) {
+func TestPRStep_StaleIdentityRefusesAnotherPRWithOverride(t *testing.T) {
 	t.Parallel()
 	for _, state := range []scm.PRState{scm.PRStateClosed, scm.PRStateMerged} {
 		t.Run(string(state), func(t *testing.T) {
@@ -296,25 +209,22 @@ func TestPRStep_StaleIdentityRefusesRetargetOfEitherPR(t *testing.T) {
 				Run: &db.Run{PRURL: &owned, PRBaseBranch: strptr("epic/feature")},
 				Log: func(string) {},
 			}
-			host := &recordingRetargetHost{state: state}
+			host := &prStateHost{state: state}
 			discovered := &scm.PR{
 				Number:     "99",
 				URL:        "https://github.com/test/repo/pull/99",
 				BaseBranch: "develop",
 			}
 
-			bound, err := bindExistingPR(context.Background(), sctx, host, discovered)
+			bound, err := bindExistingPR(context.Background(), sctx, host, discovered, "epic/feature")
 			if err == nil {
-				t.Fatal("expected stale identity to refuse retarget")
+				t.Fatal("expected stale identity to prevent an update")
 			}
 			if bound != nil {
-				t.Fatalf("bindExistingPR = %+v, want nil when retarget is refused", bound)
+				t.Fatalf("bindExistingPR = %+v, want nil for a stale identity", bound)
 			}
 			if host.stateCalls != 1 {
 				t.Fatalf("GetPRState calls = %d, want 1", host.stateCalls)
-			}
-			if host.calls != 0 {
-				t.Fatalf("retargeted %s to %s; stale identity must not move either PR", describePR(host.pr), host.base)
 			}
 			if !strings.Contains(err.Error(), "stale") && !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(string(state))) {
 				t.Fatalf("error = %v, want stale/closed/merged identity", err)
@@ -323,70 +233,28 @@ func TestPRStep_StaleIdentityRefusesRetargetOfEitherPR(t *testing.T) {
 	}
 }
 
-func TestRetargetExistingPRIfNeeded_ProviderWithoutRetargetFailsClosed(t *testing.T) {
+func TestBindExistingPR_OverrideRequiresReadableTarget(t *testing.T) {
 	t.Parallel()
-	sctx := &pipeline.StepContext{Run: &db.Run{}}
-	host := nonRetargetHost{}
-	cases := []struct {
-		name string
-		pr   *scm.PR
-	}{
-		{
-			name: "unknown live base",
-			pr:   &scm.PR{Number: "7", URL: "https://gitea.example.com/owner/repo/pulls/7"},
-		},
-		{
-			name: "known mismatched base",
-			pr:   &scm.PR{Number: "7", URL: "https://gitea.example.com/owner/repo/pulls/7", BaseBranch: "main"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			owned := tc.pr.URL
-			sctx.Run.PRURL = &owned
-			err := retargetExistingPRIfNeeded(sctx, host, tc.pr, "epic/feature")
-			if err == nil {
-				t.Fatal("expected error, got nil")
-			}
-			if !strings.Contains(err.Error(), "cannot retarget") {
-				t.Fatalf("error = %v, want cannot retarget", err)
-			}
-		})
+	owned := "https://gitea.example.com/owner/repo/pulls/7"
+	sctx := &pipeline.StepContext{Run: &db.Run{PRURL: &owned, PRBaseBranch: strptr("epic/feature")}}
+	pr := &scm.PR{Number: "7", URL: owned}
+	if _, err := bindExistingPR(context.Background(), sctx, &prStateHost{state: scm.PRStateOpen}, pr, "epic/feature"); err == nil {
+		t.Fatal("expected refusal without a confirmed target for the override")
 	}
 }
 
-// recordingRetargetHost records SetPRBaseBranch calls so identity-mismatch
-// tests can prove the discovered PR was not moved.
-type recordingRetargetHost struct {
+type prStateHost struct {
 	scm.Host
-	calls      int
 	stateCalls int
-	pr         *scm.PR
-	base       string
 	state      scm.PRState
 }
 
-func (h *recordingRetargetHost) SetPRBaseBranch(_ context.Context, pr *scm.PR, base string) error {
-	h.calls++
-	h.pr = pr
-	h.base = base
-	return nil
-}
-
-func (h *recordingRetargetHost) GetPRState(_ context.Context, _ *scm.PR) (scm.PRState, error) {
+func (h *prStateHost) GetPRState(_ context.Context, _ *scm.PR) (scm.PRState, error) {
 	h.stateCalls++
-	if h.state == "" {
-		return scm.PRStateOpen, nil
-	}
 	return h.state, nil
 }
 
 func strptr(s string) *string { return &s }
-
-// nonRetargetHost is a scm.Host that does not implement PRBaseRetargeter, so
-// a per-run --base-branch override cannot silently skip when the live forge
-// base is missing or disagrees.
-type nonRetargetHost struct{ scm.Host }
 
 func TestPRStep_SkipsWhenBranchEqualsPerRunBase(t *testing.T) {
 	t.Parallel()

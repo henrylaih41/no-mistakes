@@ -285,17 +285,16 @@ func TestUpdatePRDoesNotPassUnsupportedYesFlag(t *testing.T) {
 	}
 }
 
-func TestSetPRBaseBranchUsesTargetBranchFlag(t *testing.T) {
+func TestGetPRStateReadsTargetBranch(t *testing.T) {
 	t.Parallel()
-
 	host := New(gitlabTestCmdFactory(map[string]gitlabTestResponse{
-		"glab mr update 7 --target-branch epic/feature": {
-			stdout: "updated\n",
+		"glab mr view 7 --output json": {
+			stdout: `{"iid":7,"web_url":"https://gitlab.example.com/group/project/-/merge_requests/7","state":"opened","target_branch":"integration"}`,
 		},
 	}), nil, "", "")
-
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{Number: "7"}, "epic/feature"); err != nil {
-		t.Fatalf("SetPRBaseBranch() error = %v", err)
+	pr := &scm.PR{Number: "7"}
+	if state, err := host.GetPRState(context.Background(), pr); err != nil || state != scm.PRStateOpen || pr.BaseBranch != "integration" {
+		t.Fatalf("state = %q, base = %q, err = %v", state, pr.BaseBranch, err)
 	}
 }
 

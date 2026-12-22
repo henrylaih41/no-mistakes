@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -524,8 +525,12 @@ func FetchRemoteBranchToRef(ctx context.Context, dir, remote, branch, localRef s
 // FetchRemoteBranchToPrivateRef fetches one branch into a caller-owned private
 // ref without touching FETCH_HEAD or ordinary remote-tracking refs.
 func FetchRemoteBranchToPrivateRef(ctx context.Context, dir, remote, branch, localRef string) error {
-	refspec := fmt.Sprintf("+refs/heads/%s:%s", branch, localRef)
-	_, err := Run(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, refspec)
+	return fetchPrivateRef(ctx, dir, remote, "refs/heads/"+branch, localRef)
+}
+
+func fetchPrivateRef(ctx context.Context, dir, remote, remoteRef, localRef string) error {
+	refspec := fmt.Sprintf("+%s:%s", remoteRef, localRef)
+	_, err := Run(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", remote, refspec)
 	return err
 }
 
@@ -534,22 +539,29 @@ func FetchRemoteBranchToPrivateRef(ctx context.Context, dir, remote, branch, loc
 // this operation, allowing the caller to publish the verified object with its
 // own create-only or compare-and-swap policy.
 func FetchRemoteRef(ctx context.Context, dir, remote, remoteRef, expectedCommit string) error {
-	temporaryRef := fmt.Sprintf("refs/no-mistakes/fetch/%d-%d", os.Getpid(), time.Now().UnixNano())
-	defer func() {
-		_, _ = Run(context.WithoutCancel(ctx), dir, "update-ref", "--no-deref", "-d", temporaryRef)
-	}()
-	refspec := fmt.Sprintf("+%s:%s", remoteRef, temporaryRef)
-	if _, err := Run(ctx, dir, "fetch", "--no-tags", "--no-write-fetch-head", remote, refspec); err != nil {
-		return err
-	}
-	fetched, err := Run(ctx, dir, "rev-parse", "--verify", temporaryRef+"^{commit}")
+	fetched, err := FetchRemoteRefCommit(ctx, dir, remote, remoteRef)
 	if err != nil {
-		return fmt.Errorf("fetched ref %s is not a commit: %w", remoteRef, err)
+		return err
 	}
 	if fetched != strings.TrimSpace(expectedCommit) {
 		return fmt.Errorf("fetched ref %s moved to %s, expected %s", remoteRef, fetched, expectedCommit)
 	}
 	return nil
+}
+
+func FetchRemoteRefCommit(ctx context.Context, dir, remote, remoteRef string) (string, error) {
+	temporaryRef := "refs/no-mistakes/fetch/" + rand.Text()
+	defer func() {
+		_, _ = Run(context.WithoutCancel(ctx), dir, "update-ref", "--no-deref", "-d", temporaryRef)
+	}()
+	if err := fetchPrivateRef(ctx, dir, remote, remoteRef, temporaryRef); err != nil {
+		return "", err
+	}
+	fetched, err := ResolveRef(ctx, dir, temporaryRef)
+	if err != nil {
+		return "", fmt.Errorf("fetched ref %s is not a commit: %w", remoteRef, err)
+	}
+	return fetched, nil
 }
 
 // Push pushes HEAD to a remote ref. If forceWithLease is true, it uses an

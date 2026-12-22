@@ -170,11 +170,10 @@ func (s *CIStep) autoFixCI(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR
 	if pr != nil && strings.TrimSpace(pr.BaseBranch) != "" {
 		baseBranch = strings.TrimSpace(pr.BaseBranch)
 	}
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, rebaseBaseSHA, err := resolveBranchBaseSHA(ctx, sctx, baseBranch)
 	if err != nil {
 		return ciRepairResult{}, err
 	}
-	rebaseBaseSHA := resolveRunDefaultBranchTipSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
 	promptBaseSHA := baseSHA
 	if mergeConflict {
 		promptBaseSHA = rebaseBaseSHA
@@ -787,8 +786,7 @@ func (s *CIStep) publishRepair(sctx *pipeline.StepContext, headSHA string) (ciRe
 //
 // It is a no-op - not an error - when: the provider has no supported raw
 // content contract;
-// the branch is the configured PR base branch (the PR step never manages a
-// PR there either, see effectivePRBaseBranch); the SCM host is unavailable
+// the SCM host is unavailable
 // (matches the PR step's own skip semantics); or no PR exists yet for this
 // branch. It never mints an attestation for a PR that was not raised through
 // no-mistakes - restampPRAttestationWithSteps already enforces that. Any
@@ -800,7 +798,11 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 		return nil
 	}
 	branch := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/")
-	if branch == effectivePRBaseBranch(sctx) {
+	baseBranch, err := publicationBaseBranch(sctx)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
+	}
+	if branch == baseBranch && runPRURL(sctx) == "" {
 		return nil
 	}
 	host, reason := buildHost(sctx, provider)
@@ -820,11 +822,11 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 	if err != nil {
 		return fmt.Errorf("%w: find pull request: %v", errAttestationWriteFailed, err)
 	}
-	pr, err := bindExistingPR(sctx.Ctx, sctx, host, discovered)
+	pr, err := bindExistingPR(sctx.Ctx, sctx, host, discovered, baseBranch)
 	if err != nil {
 		return fmt.Errorf("%w: resolve pull request: %v", errAttestationWriteFailed, err)
 	}
-	if pr == nil {
+	if pr == nil || branch == baseBranch {
 		return nil
 	}
 	if err := restampPRAttestationWithSteps(sctx.Ctx, host, pr, headSHA, steps, sctx.Log, attestationPolicyFrom(sctx)); err != nil {

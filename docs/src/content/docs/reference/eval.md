@@ -48,7 +48,7 @@ A run is skipped when there is nothing honest to freeze: no Review step, no fini
 
 A case includes:
 
-- the reviewed commit, base, and trusted-config commit pinned at capture
+- the reviewed commit, the round’s target branch (`review_base_branch`) and merge base (`base_sha`), and the trusted configuration commit from the default branch
 - agent-neutral global configuration and the effective repository configuration frozen at capture
 - the original run, step, review-round, decision, and local invocation-metric records
 - the run's pinned [design context](/no-mistakes/reference/global-config/#design_context), when it had one
@@ -123,6 +123,8 @@ A candidate is `agent,model=<model>[,effort=<level>]`. The fields are the same h
 When a harness reports the model it served, replay verifies the model name against the requested candidate. Only the final segment after `/` is compared; provider metadata and preceding path segments are ignored. For example, Pi may report model `grok-4.6` and provider `xai` for a candidate requested as `openai/grok-4.6`. That is a match, while a different model name fails the replay. Keep the provider-qualified candidate rather than reducing it to a bare-model workaround.
 
 Effort is part of the candidate identity, so `codex,model=gpt-5.4,effort=low` and `codex,model=gpt-5.4,effort=high` are reported as two candidates rather than collapsing into one.
+
+Capture uses the merge base recorded by each Review round for the changed paths, file and line counts, and case classification. The old commit from the push and the trusted configuration commit remain separate. Replay uses the pinned merge base and recorded branch offline, even if the target moves. Older cases use their saved base and repository default branch.
 
 The replay restores each case into a fresh temporary bare gate and worktree, then invokes only the existing Review step. Push, PR, CI, test, lint, document, and fix loops are outside this subject under test.
 

@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS step_rounds (
     trigger_type         TEXT NOT NULL,
     findings_json        TEXT,
     reviewed_head_sha    TEXT,
+    review_base_branch   TEXT NOT NULL DEFAULT '',
+    review_base_sha      TEXT NOT NULL DEFAULT '',
     starting_head_sha    TEXT,
     trusted_config_sha   TEXT,
     global_config_yaml   BLOB,
@@ -252,6 +254,8 @@ var migrationStatements = []string{
 	// A parked round may retain the reviewed commit as a non-authoritative
 	// candidate. Only atomic review completion promotes it onto the run.
 	`ALTER TABLE step_rounds ADD COLUMN reviewed_head_sha TEXT`,
+	`ALTER TABLE step_rounds ADD COLUMN review_base_branch TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE step_rounds ADD COLUMN review_base_sha TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE step_rounds ADD COLUMN starting_head_sha TEXT`,
 	`ALTER TABLE step_rounds ADD COLUMN trusted_config_sha TEXT`,
 	`ALTER TABLE step_rounds ADD COLUMN global_config_yaml BLOB`,

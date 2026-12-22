@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -296,7 +297,9 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 	if startingHeadSHA == "" {
 		startingHeadSHA = c.ReviewedHeadSHA
 	}
-	replayRun := &db.Run{ID: "eval-" + evaluation.ID, Branch: c.Branch, HeadSHA: c.ReviewedHeadSHA, BaseSHA: c.BaseSHA}
+	defaultBranch := cmp.Or(c.DefaultBranch, "main")
+	reviewBranch := cmp.Or(c.ReviewBaseBranch, defaultBranch)
+	replayRun := &db.Run{ID: "eval-" + evaluation.ID, Branch: c.Branch, HeadSHA: c.ReviewedHeadSHA, BaseSHA: c.BaseSHA, PRBaseBranch: &reviewBranch}
 	if c.Intent != "" {
 		intent := c.Intent
 		replayRun.Intent = &intent
@@ -305,12 +308,8 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		source := c.IntentSource
 		replayRun.IntentSource = &source
 	}
-	defaultBranch := c.DefaultBranch
-	if defaultBranch == "" {
-		defaultBranch = "main"
-	}
 	replayRepo := &db.Repo{ID: "eval", WorkingPath: workDir, DefaultBranch: defaultBranch}
-	step := &steps.ReviewStep{}
+	step := &steps.ReviewStep{ReplayBaseSHA: c.BaseSHA}
 	outcome, err := step.Execute(&pipeline.StepContext{
 		Ctx:                   ctx,
 		Run:                   replayRun,
@@ -495,10 +494,7 @@ func restoreCase(ctx context.Context, store *Store, c Case, root string) (string
 	if err := restoreCaseObjects(ctx, store.poolDir(c.RepoFingerprint), gateDir, c.ID); err != nil {
 		return "", err
 	}
-	defaultBranch := c.DefaultBranch
-	if defaultBranch == "" {
-		defaultBranch = "main"
-	}
+	defaultBranch := cmp.Or(c.DefaultBranch, "main")
 	if _, err := git.Run(ctx, gateDir, "update-ref", "refs/remotes/origin/"+defaultBranch, c.TrustedConfigSHA); err != nil {
 		return "", fmt.Errorf("restore trusted default branch: %w", err)
 	}

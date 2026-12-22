@@ -47,7 +47,8 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	forcePush := isForcePushAgainstRemote(ctx, sctx.WorkDir, pushRemote, branch, branchTarget, sctx.Run.BaseSHA)
 
 	sctx.Log("fetching latest upstream state...")
-	if err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch); err != nil {
+	baseTip, err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch)
+	if err != nil {
 		return nil, fmt.Errorf("fetch base branch %q before rebase: %w", defaultBranch, err)
 	}
 	// Sync the push branch's remote-tracking ref only when we are about to rebase
@@ -62,7 +63,7 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// what lets the push step's content check catch that case.
 	if !forcePush && branch != "" && branch != defaultBranch {
 		if strings.TrimSpace(sctx.Repo.ForkURL) == "" {
-			if err := fetchRunUpstreamBranch(ctx, sctx, branch); err != nil {
+			if _, err := fetchRunUpstreamBranch(ctx, sctx, branch); err != nil {
 				sctx.LogFile(fmt.Sprintf("warning: could not fetch origin/%s: %v", branch, err))
 			}
 		} else if err := git.FetchRemoteBranchToRef(ctx, sctx.WorkDir, pushRemote, branch, branchTarget); err != nil {
@@ -117,7 +118,7 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 				return nil, err
 			}
 		}
-		outcome, err := updateHeadSHA(ctx, sctx)
+		outcome, err := updateHeadSHA(ctx, sctx, defaultBranch, baseTip)
 		if err == nil {
 			if sctx.Run.HeadSHA == before {
 				outcome.FixSummary = NoChangesAppliedSummary
@@ -170,7 +171,7 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}, nil
 	}
 
-	return updateHeadSHA(ctx, sctx)
+	return updateHeadSHA(ctx, sctx, defaultBranch, baseTip)
 }
 
 // rebaseTargets returns the ordered list of refs to rebase onto.
@@ -806,7 +807,7 @@ func dedupeRebaseFindings(findings []Finding) []Finding {
 
 // updateHeadSHA syncs the run's head SHA after rebase and checks for an empty diff.
 // When the branch diff against the default branch is empty, SkipRemaining is set.
-func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
+func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext, defaultBranch, baseTip string) (*pipeline.StepOutcome, error) {
 	headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve head after rebase: %w", err)
@@ -826,10 +827,9 @@ func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext) (*pipeline.S
 	// Execute already fetched the base branch (fail-closed) before integrating,
 	// so reuse that ref instead of fetching again after HEAD was rewritten and
 	// persisted: a failure here could not undo either.
-	defaultBranch := effectivePRBaseBranch(sctx)
-	baseSHA := mergeBaseWithDefaultBranch(ctx, sctx.WorkDir, defaultBranch)
-	if baseSHA == "" {
-		baseSHA = resolveBaseSHA(ctx, sctx.WorkDir, sctx.Run.BaseSHA, defaultBranch)
+	baseSHA, err := mergeBaseWithTarget(ctx, sctx.WorkDir, defaultBranch, baseTip)
+	if err != nil {
+		return nil, err
 	}
 	diff, err := git.Diff(ctx, sctx.WorkDir, baseSHA, "HEAD")
 	if err == nil && strings.TrimSpace(diff) == "" {

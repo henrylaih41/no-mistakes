@@ -1249,33 +1249,35 @@ rounds:
 		}
 
 		// Persist this execution round.
-		var findingsPtr *string
+		round := db.StepRound{StepResultID: sr.ID, Round: roundNum, Trigger: nextTrigger, DurationMS: roundDuration}
 		if effectiveFindings != "" {
-			findingsPtr = &effectiveFindings
+			round.FindingsJSON = &effectiveFindings
 		}
-		var fixSummaryPtr *string
 		if outcome.FixSummary != "" {
-			s := outcome.FixSummary
-			fixSummaryPtr = &s
+			round.FixSummary = &outcome.FixSummary
 		}
-		var inserted *db.StepRound
-		var dbErr error
-		roundTrigger := nextTrigger
 		if stepName == types.StepReview {
+			round.ReviewBase = outcome.ReviewBase
+			if reviewApprovedHeadSHA != "" {
+				round.ReviewedHeadSHA = &reviewApprovedHeadSHA
+			}
 			if e.config != nil && e.config.CaptureEvalProvenance {
-				inserted, dbErr = e.db.InsertReviewStepRoundWithProvenance(sr.ID, roundNum, roundTrigger, findingsPtr, fixSummaryPtr, reviewApprovedHeadSHA, reviewStartingHeadSHA, e.config.TrustedConfigSHA, e.config.ReplayGlobalYAML, e.config.ReplayRepoYAML, roundDuration)
-			} else {
-				inserted, dbErr = e.db.InsertReviewStepRound(sr.ID, roundNum, roundTrigger, findingsPtr, fixSummaryPtr, reviewApprovedHeadSHA, roundDuration)
+				round.StartingHeadSHA = &reviewStartingHeadSHA
+				round.TrustedConfigSHA = &e.config.TrustedConfigSHA
+				round.GlobalConfigYAML = e.config.ReplayGlobalYAML
+				round.RepoConfigYAML = e.config.ReplayRepoYAML
 			}
 		} else {
-			inserted, dbErr = e.db.InsertStepRoundWithRepair(sr.ID, roundNum, roundTrigger, findingsPtr, fixSummaryPtr, outcome.RepairPublished, roundDuration)
+			round.RepairPublished = outcome.RepairPublished
 		}
+		inserted, dbErr := e.db.InsertRound(round)
 		if dbErr != nil {
-			currentRoundID = roundInsertID(currentRoundID, inserted, dbErr)
+			if round.ReviewBase.Branch != "" {
+				return false, "", fmt.Errorf("record review base: %w", dbErr)
+			}
 			slog.Warn("failed to insert step round", "step", stepName, "round", roundNum, "error", dbErr)
-		} else {
-			currentRoundID = roundInsertID(currentRoundID, inserted, nil)
 		}
+		currentRoundID = roundInsertID(currentRoundID, inserted, dbErr)
 
 		// If the step produced a PR URL, propagate it to the run and emit an update.
 		if outcome.PRURL != "" {
@@ -1336,6 +1338,7 @@ rounds:
 		// effectiveFindings only by the reserved cap finding, which never
 		// reaches the round, the outstanding set, or the fixer.
 		gateFindings := effectiveFindings
+		findingsPtr := round.FindingsJSON
 		capGate := false
 		if !outcome.NeedsApproval && !hasAskUserFindingsJSON(effectiveFindings) && !hasBlockingFindingsJSON(effectiveFindings) && (!carryFindings || !hasSelectedFindingsJSON(effectiveFindings, selectedOutstandingIDs)) {
 			// Step completed without needing approval.

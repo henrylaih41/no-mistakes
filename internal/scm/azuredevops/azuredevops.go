@@ -341,6 +341,9 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err != nil {
 		return "", err
 	}
+	if pr.BaseBranch == "" {
+		pr.BaseBranch = h.toPR(got).BaseBranch
+	}
 	return normalizePRState(got.Status), nil
 }
 

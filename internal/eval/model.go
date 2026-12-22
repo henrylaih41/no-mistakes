@@ -163,6 +163,7 @@ type Manifest struct {
 	RepoFingerprint  string `json:"repo_fingerprint"`
 	Branch           string `json:"branch"`
 	DefaultBranch    string `json:"default_branch"`
+	ReviewBaseBranch string `json:"review_base_branch,omitempty"`
 	BaseSHA          string `json:"base_sha"`
 	HeadSHA          string `json:"head_sha"`
 	StartingHeadSHA  string `json:"starting_head_sha"`

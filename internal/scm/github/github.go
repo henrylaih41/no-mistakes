@@ -392,20 +392,6 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	return scm.PRContent{Title: *parsed.Title, Body: *parsed.Body}, nil
 }
 
-func (h *Host) SetPRBaseBranch(ctx context.Context, pr *scm.PR, baseBranch string) error {
-	selector, err := prSelector(pr)
-	if err != nil {
-		return err
-	}
-	args := append([]string{"pr", "edit", selector}, h.repoArgs()...)
-	args = append(args, "--base", baseBranch)
-	cmd := h.cmd(ctx, "gh", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("gh pr edit --base: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
 // withStderr adds the CLI's stderr to the error of a failed cmd.Output(), which
 // otherwise reads only "exit status 1". Callers of the PR step's retry need the
 // forge's own message (for example "HTTP 504") to tell a transient failure from

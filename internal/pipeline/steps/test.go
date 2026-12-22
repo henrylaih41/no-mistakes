@@ -35,7 +35,7 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	ctx := sctx.Ctx
 	startHead := sctx.Run.HeadSHA
 	baseBranch := effectivePRBaseBranch(sctx)
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, _, err := resolveBranchBaseSHA(ctx, sctx, baseBranch)
 	if err != nil {
 		return nil, err
 	}
