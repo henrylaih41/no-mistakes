@@ -835,6 +835,38 @@ func TestGetPRContentFailsClosedWithoutIdentity(t *testing.T) {
 	}
 }
 
+func TestGetPRStateForSource(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, fork, source   string
+		wantMatch, wantError bool
+	}{
+		{"local", "", `"headRefName":"feature","isCrossRepository":false`, true, false},
+		{"other branch", "", `"headRefName":"Feature","isCrossRepository":false`, false, false},
+		{"missing branch", "", `"isCrossRepository":false`, false, true},
+		{"configured fork", "alice/repo", `"headRefName":"feature","headRepositoryOwner":{"login":"Alice"}`, true, false},
+		{"different fork", "alice/repo", `"headRefName":"feature","headRepositoryOwner":{"login":"bob"}`, false, false},
+		{"different fork branch", "alice/repo", `"headRefName":"other","headRepositoryOwner":{"login":"alice"}`, false, false},
+		{"missing fork owner", "alice/repo", `"headRefName":"feature","headRepositoryOwner":null`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := "isCrossRepository"
+			if tc.fork != "" {
+				field = "headRepositoryOwner"
+			}
+			host := NewWithFork(githubTestCmdFactory(map[string]githubTestResponse{
+				"gh pr view 42 --repo test/repo --json state,headRefName," + field: {
+					stdout: `{"state":"OPEN",` + tc.source + `}`,
+				},
+			}), nil, "", "test/repo", tc.fork, false)
+			state, matches, err := host.GetPRStateForSource(context.Background(), &scm.PR{Number: "42"}, "feature")
+			if state != scm.PRStateOpen || matches != tc.wantMatch || (err != nil) != tc.wantError {
+				t.Fatalf("state = %q, matches = %t, err = %v", state, matches, err)
+			}
+		})
+	}
+}
+
 func TestGetPRStatePassesRepoFlag(t *testing.T) {
 	t.Parallel()
 
@@ -1461,8 +1493,8 @@ func TestFindPRFiltersByBaseBranch(t *testing.T) {
 	t.Parallel()
 
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr list --head feature/refactor --base release/1.0 --state open --json number,url,baseRefName,isCrossRepository": {
-			stdout: `[{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"release/1.0","isCrossRepository":false}]` + "\n",
+		"gh pr list --head feature/refactor --base release/1.0 --state open --json number,url,baseRefName,headRefName,isCrossRepository": {
+			stdout: `[{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"release/1.0","headRefName":"feature/refactor","isCrossRepository":false}]` + "\n",
 		},
 	}), nil, "", "")
 
@@ -1483,9 +1515,9 @@ func TestFindPRFiltersByBaseBranch(t *testing.T) {
 
 func TestFindPRCountsOnlyDistinctSameRepositoryHeads(t *testing.T) {
 	t.Parallel()
-	const fork = `{"number":40,"url":"https://github.com/test/repo/pull/40","baseRefName":"main","isCrossRepository":true}`
-	const local = `{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration","isCrossRepository":false}`
-	const other = `{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"release","isCrossRepository":false}`
+	const fork = `{"number":40,"url":"https://github.com/test/repo/pull/40","baseRefName":"main","headRefName":"integration","isCrossRepository":true}`
+	const local = `{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration","headRefName":"integration","isCrossRepository":false}`
+	const other = `{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"release","headRefName":"integration","isCrossRepository":false}`
 	for _, tc := range []struct {
 		entries   string
 		wantLocal bool
@@ -1496,7 +1528,7 @@ func TestFindPRCountsOnlyDistinctSameRepositoryHeads(t *testing.T) {
 		{local + "," + fork + "," + other, true, true},
 	} {
 		host := New(githubTestCmdFactory(map[string]githubTestResponse{
-			"gh pr list --head integration --repo test/repo --state open --json number,url,baseRefName,isCrossRepository": {
+			"gh pr list --head integration --repo test/repo --state open --json number,url,baseRefName,headRefName,isCrossRepository": {
 				stdout: "[" + tc.entries + "]",
 			},
 		}), nil, "", "test/repo")
@@ -1543,7 +1575,7 @@ func TestFindPRReturnsCLIError(t *testing.T) {
 	t.Parallel()
 
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName,isCrossRepository": {
+		"gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName,headRefName,isCrossRepository": {
 			stderr: "api unavailable\n",
 			code:   1,
 		},
@@ -1565,7 +1597,7 @@ func TestFindPRRejectsURLForDifferentRepository(t *testing.T) {
 	t.Parallel()
 
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr list --head feature/refactor --base main --repo parent/repo --state open --json number,url,baseRefName,isCrossRepository": {
+		"gh pr list --head feature/refactor --base main --repo parent/repo --state open --json number,url,baseRefName,headRefName,isCrossRepository": {
 			stdout: `[{"number":42,"url":"https://github.com/other/repo/pull/42","baseRefName":"main"}]` + "\n",
 		},
 	}), nil, "github.com", "parent/repo")
@@ -1585,8 +1617,8 @@ func TestFindPRRejectsURLForDifferentRepository(t *testing.T) {
 func TestFindPRReturnsJSONError(t *testing.T) {
 	t.Parallel()
 
-	const findPRListCommand = "gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName,isCrossRepository"
-	valid := `{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"main"}`
+	const findPRListCommand = "gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName,headRefName,isCrossRepository"
+	valid := `{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"main","headRefName":"feature/refactor","isCrossRepository":false}`
 	for _, output := range []string{
 		"[{\n",
 		"null\n",

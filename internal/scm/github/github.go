@@ -236,31 +236,55 @@ func parsePullRequestURL(raw, expectedHost, expectedRepo string) (int, error) {
 	return number, nil
 }
 
+type prSource struct {
+	HeadRefName         string
+	IsCrossRepository   *bool
+	HeadRepositoryOwner struct {
+		Login string
+	}
+}
+
+func (h *Host) sourceFields() string {
+	if h.forkOwner != "" {
+		return "headRefName,headRepositoryOwner"
+	}
+	return "headRefName,isCrossRepository"
+}
+
+func (h *Host) matchesSource(source prSource, branch string) (bool, error) {
+	if strings.TrimSpace(source.HeadRefName) == "" {
+		return false, errors.New("missing headRefName")
+	}
+	if h.forkOwner == "" {
+		if source.IsCrossRepository == nil {
+			return false, errors.New("missing isCrossRepository")
+		}
+		return source.HeadRefName == branch && !*source.IsCrossRepository, nil
+	}
+	owner := strings.TrimSpace(source.HeadRepositoryOwner.Login)
+	if owner == "" {
+		return false, errors.New("missing headRepositoryOwner login")
+	}
+	return source.HeadRefName == branch && strings.EqualFold(owner, h.forkOwner), nil
+}
+
 func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error) {
 	args := []string{"pr", "list", "--head", branch}
 	if strings.TrimSpace(base) != "" {
 		args = append(args, "--base", base)
 	}
 	args = append(args, h.repoArgs()...)
-	jsonFields := "number,url,baseRefName,isCrossRepository"
-	if h.forkOwner != "" {
-		jsonFields = "number,url,baseRefName,headRefName,headRepositoryOwner"
-	}
-	args = append(args, "--state", "open", "--json", jsonFields)
+	args = append(args, "--state", "open", "--json", "number,url,baseRefName,"+h.sourceFields())
 	cmd := h.cmd(ctx, "gh", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("gh pr list: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	var prs []struct {
-		Number              int    `json:"number"`
-		URL                 string `json:"url"`
-		BaseRefName         string `json:"baseRefName"`
-		HeadRefName         string `json:"headRefName"`
-		IsCrossRepository   bool   `json:"isCrossRepository"`
-		HeadRepositoryOwner *struct {
-			Login string `json:"login"`
-		} `json:"headRepositoryOwner"`
+		Number      int    `json:"number"`
+		URL         string `json:"url"`
+		BaseRefName string `json:"baseRefName"`
+		prSource
 	}
 	if err := json.Unmarshal(out, &prs); err != nil {
 		return nil, fmt.Errorf("parse gh pr list JSON: %w", err)
@@ -284,17 +308,11 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		if candidate.Number != number {
 			return nil, fmt.Errorf("parse gh pr list JSON: entry %d PR number %d does not match URL number %d", i, candidate.Number, number)
 		}
-		if h.forkOwner != "" {
-			if strings.TrimSpace(candidate.HeadRefName) == "" {
-				return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing headRefName", i)
-			}
-			if candidate.HeadRepositoryOwner == nil || strings.TrimSpace(candidate.HeadRepositoryOwner.Login) == "" {
-				return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing headRepositoryOwner login", i)
-			}
-			if candidate.HeadRefName != branch || !strings.EqualFold(strings.TrimSpace(candidate.HeadRepositoryOwner.Login), h.forkOwner) {
-				continue
-			}
-		} else if candidate.IsCrossRepository {
+		matches, err := h.matchesSource(candidate.prSource, branch)
+		if err != nil {
+			return nil, fmt.Errorf("parse gh pr list JSON: entry %d %w", i, err)
+		}
+		if !matches {
 			continue
 		}
 		first = scm.SelectOpenPR(first, &scm.PR{
@@ -349,25 +367,32 @@ func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) 
 
 var _ scm.PRContentReader = (*Host)(nil)
 
-func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, error) {
+func (h *Host) viewPR(ctx context.Context, pr *scm.PR, fields string, result any) error {
 	selector, err := prSelector(pr)
 	if err != nil {
-		return scm.PRContent{}, err
+		return err
 	}
 	args := append([]string{"pr", "view", selector}, h.repoArgs()...)
-	args = append(args, "--json", "title,body,baseRefName,state")
+	args = append(args, "--json", fields)
 	out, err := h.cmd(ctx, "gh", args...).Output()
 	if err != nil {
-		return scm.PRContent{}, fmt.Errorf("gh pr view: %w", withStderr(err))
+		return fmt.Errorf("gh pr view: %w", withStderr(err))
 	}
+	if err := json.Unmarshal(out, result); err != nil {
+		return fmt.Errorf("parse gh pr view: %w", err)
+	}
+	return nil
+}
+
+func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, error) {
 	var parsed struct {
 		Title       *string `json:"title"`
 		Body        *string `json:"body"`
 		BaseRefName string  `json:"baseRefName"`
 		State       string  `json:"state"`
 	}
-	if err := json.Unmarshal(out, &parsed); err != nil {
-		return scm.PRContent{}, fmt.Errorf("parse gh pr view: %w", err)
+	if err := h.viewPR(ctx, pr, "title,body,baseRefName,state", &parsed); err != nil {
+		return scm.PRContent{}, err
 	}
 	pr.State = normalizePRState(parsed.State)
 	if parsed.Title == nil || parsed.Body == nil {
@@ -389,6 +414,22 @@ func withStderr(err error) error {
 		}
 	}
 	return err
+}
+
+func (h *Host) GetPRStateForSource(ctx context.Context, pr *scm.PR, branch string) (scm.PRState, bool, error) {
+	var result struct {
+		State string
+		prSource
+	}
+	if err := h.viewPR(ctx, pr, "state,"+h.sourceFields(), &result); err != nil {
+		return "", false, err
+	}
+	state := normalizePRState(result.State)
+	if state != scm.PRStateOpen {
+		return state, false, nil
+	}
+	matches, err := h.matchesSource(result.prSource, branch)
+	return state, matches, err
 }
 
 func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) {

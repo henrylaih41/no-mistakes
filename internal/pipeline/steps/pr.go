@@ -277,8 +277,9 @@ func publicationBaseBranch(sctx *pipeline.StepContext) (string, error) {
 }
 
 func bindExistingPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, reviewed string) (*scm.PR, error) {
-	direct := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/") == reviewed
-	existing, err := selectOpenPR(ctx, sctx, host, discovered, direct)
+	branch := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/")
+	direct := branch == reviewed
+	existing, err := selectOpenPR(ctx, sctx, host, discovered, branch, direct)
 	if err != nil || existing == nil {
 		return nil, err
 	}
@@ -329,7 +330,11 @@ func updatePublication(ctx context.Context, host scm.Host, pr *scm.PR, content s
 	return updated, pr.CheckTarget()
 }
 
-func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, direct bool) (*scm.PR, error) {
+type prSourceStateReader interface {
+	GetPRStateForSource(context.Context, *scm.PR, string) (scm.PRState, bool, error)
+}
+
+func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, branch string, direct bool) (*scm.PR, error) {
 	owned := runPRURL(sctx)
 	if owned == "" {
 		return discovered, nil
@@ -341,33 +346,48 @@ func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host
 	if !samePRIdentity(owned, discovered) {
 		ownedPR = prFromOwnedURL(owned)
 	}
-	state, err := host.GetPRState(ctx, ownedPR)
+	var state scm.PRState
+	var err error
+	matches := true
+	if reader, ok := host.(prSourceStateReader); ok {
+		state, matches, err = reader.GetPRStateForSource(ctx, ownedPR, branch)
+	} else {
+		state, err = host.GetPRState(ctx, ownedPR)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read persisted pull request %s state: %w", owned, err)
 	}
-	switch state {
-	case scm.PRStateClosed, scm.PRStateMerged:
-		if ownedPR == discovered {
-			if discovered.HasOtherOpen {
-				return nil, fmt.Errorf("%w: persisted pull request %s is stale (%s) and another open pull request uses this branch", scm.ErrPRNotOpen, owned, strings.ToLower(string(state)))
-			}
-			discovered = nil
-		}
-		if direct && discovered == nil {
-			return nil, sctx.DB.ClearRunPR(sctx.Run)
-		}
-		if runPRBaseBranch(sctx) != "" {
-			return nil, fmt.Errorf("persisted pull request %s is stale (%s), refusing to update another pull request", owned, strings.ToLower(string(state)))
-		}
-		return discovered, nil
-	case scm.PRStateOpen:
+	if state == scm.PRStateOpen && matches {
 		if ownedPR != discovered && sctx.Log != nil {
 			sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, discovered.Description()))
 		}
 		return ownedPR, nil
-	default:
+	}
+	if !state.Terminal() && state != scm.PRStateOpen {
 		return nil, fmt.Errorf("cannot confirm persisted pull request %s state: %q", owned, state)
 	}
+	if ownedPR == discovered {
+		if discovered.HasOtherOpen {
+			if state == scm.PRStateOpen {
+				return nil, fmt.Errorf("persisted pull request %s has a different source and another open pull request uses this branch", owned)
+			}
+			return nil, fmt.Errorf("%w: persisted pull request %s is stale (%s) and another open pull request uses this branch", scm.ErrPRNotOpen, owned, strings.ToLower(string(state)))
+		}
+		discovered = nil
+	}
+	if direct && discovered == nil {
+		return nil, sctx.DB.ClearRunPR(sctx.Run)
+	}
+	if state == scm.PRStateOpen {
+		if discovered != nil && runPRBaseBranch(sctx) != "" {
+			return nil, fmt.Errorf("persisted pull request %s has a different source, refusing to update another pull request", owned)
+		}
+		return discovered, sctx.DB.ClearRunPR(sctx.Run)
+	}
+	if runPRBaseBranch(sctx) != "" {
+		return nil, fmt.Errorf("persisted pull request %s is stale (%s), refusing to update another pull request", owned, strings.ToLower(string(state)))
+	}
+	return discovered, nil
 }
 
 func prFromOwnedURL(owned string) *scm.PR {

@@ -290,15 +290,24 @@ func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PR
 	return pr, nil
 }
 
-func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) (*scm.PR, error) {
-	id := pr.Number
-	if id == "" && pr != nil {
-		if num, err := scm.ExtractPRNumber(pr.URL); err == nil {
-			id = num
-		}
+func mergeRequestNumber(pr *scm.PR) (string, error) {
+	if pr == nil {
+		return "", errors.New("missing merge request identity")
 	}
-	if id == "" && pr != nil {
-		id = pr.URL
+	if pr.Number != "" {
+		return pr.Number, nil
+	}
+	id, err := scm.ExtractPRNumber(pr.URL)
+	if err != nil {
+		return "", errors.New("missing merge request number")
+	}
+	return id, nil
+}
+
+func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) (*scm.PR, error) {
+	id, err := mergeRequestNumber(pr)
+	if err != nil {
+		return nil, err
 	}
 	// Unlike `glab mr create`, `glab mr update` (glab v1.5x) has no
 	// -y/--yes confirmation-skip flag at all; passing it fails the whole
@@ -361,7 +370,11 @@ func validateMRTitle(title string) error {
 }
 
 func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) {
-	mr, err := h.viewMR(ctx, pr.Number)
+	id, err := mergeRequestNumber(pr)
+	if err != nil {
+		return "", err
+	}
+	mr, err := h.viewMR(ctx, id)
 	if err != nil {
 		return "", err
 	}

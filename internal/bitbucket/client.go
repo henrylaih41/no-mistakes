@@ -32,7 +32,6 @@ type PullRequest struct {
 	State            string
 	SourceCommitHash string
 	BaseBranch       string
-	hasOtherOpen     bool
 }
 
 type CommitStatus struct {
@@ -116,7 +115,7 @@ func parseRepoPath(path string) (RepoRef, error) {
 	return RepoRef{Workspace: parts[0], RepoSlug: parts[1]}, nil
 }
 
-func (c *Client) FindOpenPRBySourceBranch(ctx context.Context, repo RepoRef, branch, destBranch string) (*PullRequest, error) {
+func (c *Client) listOpenPRsBySourceBranch(ctx context.Context, repo RepoRef, branch, destBranch string) ([]bitbucketPullRequest, error) {
 	query := url.Values{}
 	clauses := []string{
 		fmt.Sprintf(`source.branch.name=%q`, branch),
@@ -137,7 +136,6 @@ func (c *Client) FindOpenPRBySourceBranch(ctx context.Context, repo RepoRef, bra
 	if response == nil || response.Values == nil {
 		return nil, fmt.Errorf("decode Bitbucket PR list: expected values array")
 	}
-	var first *PullRequest
 	for i := range response.Values {
 		candidate := &response.Values[i]
 		if candidate.ID <= 0 {
@@ -147,16 +145,8 @@ func (c *Client) FindOpenPRBySourceBranch(ctx context.Context, repo RepoRef, bra
 		if candidate.Links.HTML.Href == "" {
 			return nil, fmt.Errorf("decode Bitbucket PR list: entry %d missing configured repository identity", i)
 		}
-		if normalizePRState(candidate.State).Terminal() {
-			continue
-		}
-		if first == nil {
-			first = candidate.toPullRequest()
-		} else if first.ID != candidate.ID {
-			first.hasOtherOpen = true
-		}
 	}
-	return first, nil
+	return response.Values, nil
 }
 
 func (c *Client) CreatePR(ctx context.Context, repo RepoRef, sourceBranch, destBranch, title, body string, draft bool) (*PullRequest, error) {

@@ -20,6 +20,7 @@ import (
 )
 
 const verifyPyRelPath = "../../../.github/actions/require-no-mistakes/verify.py"
+const featurePRList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main","headRefName":"feature","isCrossRepository":false}]`
 
 func compliantPipelineBody(t *testing.T, headSHA string) string {
 	t.Helper()
@@ -387,7 +388,7 @@ func TestCIStep_PublishRepairRebindsAttestationAcrossRepairPushes(t *testing.T) 
 	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
 	env := fakeCIGH(t, "OPEN", `[{"name":"test","state":"FAILURE","bucket":"fail"}]`)
 	f.sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+		featurePRList,
 		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
 		"FAKE_CLI_PR_TITLE=fix: ci",
 		"FAKE_CLI_LOG="+logFile,
@@ -459,7 +460,7 @@ func TestCIStep_PublishRepairFailsWhenAttestationCannotSettle(t *testing.T) {
 	}
 	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
 	f.sctx.Env = append(fakeCIGH(t, "OPEN", `[{"name":"test","state":"FAILURE","bucket":"fail"}]`),
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+		featurePRList,
 		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
 		"FAKE_CLI_PR_TITLE=fix: ci",
 		"FAKE_CLI_PR_EDIT_ERR=provider unavailable",
@@ -520,7 +521,7 @@ func TestCIStep_PublishRepairDoesNotMintAttestation(t *testing.T) {
 	f.sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
 	env := fakeCIGH(t, "OPEN", `[{"name":"test","state":"FAILURE","bucket":"fail"}]`)
 	f.sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+		featurePRList,
 		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
 		"FAKE_CLI_PR_TITLE=feat: hand rolled",
 		"FAKE_CLI_LOG="+logFile,
@@ -599,8 +600,8 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 		"FAKE_CLI_LOG="+logFile,
 	)
 
-	const matchingList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration"}]`
-	const staleList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`
+	const matchingList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration","headRefName":"feature","isCrossRepository":false}]`
+
 	sctx.Env = append(env, matchingList, `FAKE_CLI_PR_CONTENT_JSON={"state":"CLOSED","baseRefName":"integration","title":"test"}`)
 	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("expected a closed PR to stop publication despite the missing body, got %v", err)
@@ -609,7 +610,7 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 		t.Fatalf("expected a single content read: %s, %v", log, err)
 	}
 	for _, mismatch := range [][]string{
-		{staleList},
+		{featurePRList},
 		{matchingList, "FAKE_CLI_PR_BASE=main"},
 		{matchingList, `FAKE_CLI_PR_CONTENT_JSON={"title":"test","body":"","baseRefName":"main"}`},
 	} {
@@ -629,7 +630,7 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 			t.Fatalf("publication was recorded on refusal: %+v, %v", run, err)
 		}
 	}
-	sctx.Env = append(env, staleList, "FAKE_CLI_PR_BASE=integration")
+	sctx.Env = append(env, featurePRList, "FAKE_CLI_PR_BASE=integration")
 	if _, err := (&PushStep{}).Execute(sctx); err != nil {
 		t.Fatalf("push step failed: %v", err)
 	}
@@ -658,6 +659,68 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 	}
 }
 
+func TestAttestHeadBeforePush_SavedGitHubSource(t *testing.T) {
+	t.Parallel()
+	dir, base, head := setupGitRepo(t)
+	const saved = "https://github.com/test/repo/pull/42"
+	const foreign = `{"state":"OPEN","headRefName":"feature","isCrossRepository":true}`
+	const listed = `[{"number":42,"url":"https://github.com/test/repo/pull/42","headRefName":"feature","isCrossRepository":true,"baseRefName":"main"}]`
+	const sibling = `[{"number":99,"url":"https://github.com/test/repo/pull/99","headRefName":"feature","isCrossRepository":false,"baseRefName":"main"}]`
+	for _, tc := range []struct {
+		name, list, source, base, override, wantError string
+	}{
+		{"listed contributor", listed, foreign, "main", "", ""},
+		{"unlisted contributor with override", "[]", foreign, "main", "main", ""},
+		{"direct push", "[]", foreign, "feature", "", ""},
+		{"direct push with override", listed, foreign, "main", "feature", ""},
+		{"different sibling under override", sibling, foreign, "main", "main", "refusing to update another"},
+		{"unreadable repository", "[]", `{"state":"OPEN","headRefName":"feature"}`, "main", "", "missing isCrossRepository"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, base, head, config.Commands{})
+			sctx.Config.PR.BaseBranch = tc.base
+			if tc.override != "" {
+				sctx.Run.PRBaseBranch = strptr(tc.override)
+			}
+			recordReviewApproval(t, sctx, head)
+			if err := sctx.DB.UpdateRunPRURL(sctx.Run.ID, saved); err != nil {
+				t.Fatal(err)
+			}
+			sctx.Run.PRURL = strptr(saved)
+			env, logFile := fakeGHWithBase(t, saved, "main")
+			sctx.Env = append(env, "FAKE_CLI_PR_LIST_JSON="+tc.list, "FAKE_CLI_PR_STATE_JSON="+tc.source,
+				"FAKE_CLI_PR_BODY="+compliantPipelineBody(t, base))
+			err := attestHeadBeforePush(sctx, head, nil)
+			if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("pre-push error = %v, want %q", err, tc.wantError)
+			}
+			assertNoPRWrite(t, logFile)
+			stored, err := sctx.DB.GetRun(sctx.Run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError != "" {
+				if runPRURL(sctx) != saved || stored.PRURL == nil || *stored.PRURL != saved {
+					t.Fatal("refusal lost the saved identity")
+				}
+				if _, err := (&PRStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("PR step error = %v, want %q", err, tc.wantError)
+				}
+				assertNoPRWrite(t, logFile)
+				return
+			}
+			if sctx.Run.PRURL != nil || stored.PRURL != nil {
+				t.Fatal("unrelated PR survived publication")
+			}
+			if tc.base == "feature" || tc.override == "feature" {
+				if out, err := (&CIStep{}).Execute(sctx); err != nil || !out.Skipped || out.SkipReason != "no PR URL found" {
+					t.Fatalf("CI should skip the unrelated PR: %+v, %v", out, err)
+				}
+			}
+		})
+	}
+}
+
 func TestAttestHeadBeforePush_DirectPushWithSavedPR(t *testing.T) {
 	t.Parallel()
 	dir, base, head := setupGitRepo(t)
@@ -676,7 +739,7 @@ func TestAttestHeadBeforePush_DirectPushWithSavedPR(t *testing.T) {
 	}
 	sctx.Run = run
 	recordReviewApproval(t, sctx, head)
-	const listed = `[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"feature"}]`
+	const listed = `[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"feature","headRefName":"feature","isCrossRepository":false}]`
 	for _, tc := range []struct {
 		name, state, list, stateErr, wantError string
 	}{
@@ -684,7 +747,7 @@ func TestAttestHeadBeforePush_DirectPushWithSavedPR(t *testing.T) {
 		{"merged after discovery", "MERGED", listed, "", ""},
 		{"unknown state", "UNKNOWN", listed, "", "cannot confirm"},
 		{"lookup failure", "", "[]", "lookup failed", "lookup failed"},
-		{"different open PR", "CLOSED", `[{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"feature"}]`, "", "stale"},
+		{"different open PR", "CLOSED", `[{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"feature","headRefName":"feature","isCrossRepository":false}]`, "", "stale"},
 		{"open with newer target", "OPEN", listed, "", "rerun --base-branch 'main'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -831,7 +894,7 @@ func TestPushStep_AttestationWriteFailureAbortsBeforePush(t *testing.T) {
 	}
 	env := fakeCIGH(t, "OPEN", `[]`)
 	sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+		featurePRList,
 		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
 		"FAKE_CLI_PR_TITLE=fix: existing pr",
 		"FAKE_CLI_PR_EDIT_ERR=provider unavailable",
@@ -914,7 +977,7 @@ func TestPushStep_PushFailureAfterAttestationLeavesBodyAhead(t *testing.T) {
 		"FAKE_CLI_STATE=OPEN",
 		"FAKE_CLI_CHECKS=[]",
 		"FAKE_CLI_PR_HEAD_SHA=deadbeef",
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+		featurePRList,
 		"FAKE_CLI_PR_BODY_FILE=" + bodyFile,
 		"FAKE_CLI_PR_TITLE=fix: existing pr",
 		"FAKE_CLI_REAL_GIT=" + realGit,
@@ -980,7 +1043,7 @@ func TestPushStep_DoesNotMintAttestation(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "gh.log")
 	env := fakeCIGH(t, "OPEN", `[]`)
 	sctx.Env = append(env,
-		"FAKE_CLI_PR_LIST_JSON=[{\"number\":42,\"url\":\"https://github.com/test/repo/pull/42\",\"baseRefName\":\"main\"}]",
+		featurePRList,
 		"FAKE_CLI_PR_BODY_FILE="+bodyFile,
 		"FAKE_CLI_PR_TITLE=feat: hand rolled",
 		"FAKE_CLI_LOG="+logFile,
@@ -1028,9 +1091,9 @@ func TestPushStep_ChecksOpenPRForDirectPush(t *testing.T) {
 	for _, saved := range []bool{false, true} {
 		if saved {
 			sctx.Run.PRURL = strptr("https://github.com/test/repo/pull/42")
-			sctx.Env = append(env, "FAKE_CLI_PR_BASE=main")
+			sctx.Env = append(env, "FAKE_CLI_PR_BASE=main", `FAKE_CLI_PR_STATE_JSON={"state":"OPEN","headRefName":"integration","isCrossRepository":false}`)
 		} else {
-			sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`)
+			sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main","headRefName":"integration","isCrossRepository":false}]`)
 		}
 		if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "rerun --base-branch 'main'") {
 			t.Fatalf("expected refusal for PR targeting main (saved=%t), got %v", saved, err)
@@ -1067,7 +1130,7 @@ func TestPushStep_DirectPushAfterListedPRCloses(t *testing.T) {
 	sctx.Run.PRURL = strptr(saved)
 	logFile := filepath.Join(t.TempDir(), "gh.log")
 	env := append(fakeCIGH(t, "CLOSED", "[]"), "FAKE_CLI_LOG="+logFile)
-	const list = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main","isCrossRepository":false},{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"release","isCrossRepository":%t}]`
+	const list = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main","headRefName":"integration","isCrossRepository":false},{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"release","headRefName":"integration","isCrossRepository":%t}]`
 	sctx.Env = append(env, fmt.Sprintf(list, false))
 	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "another open pull request") {
 		t.Fatalf("expected refusal for second open PR, got %v", err)

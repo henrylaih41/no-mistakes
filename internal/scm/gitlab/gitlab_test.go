@@ -228,7 +228,7 @@ func TestFindPRWithoutIIDKeepsNumberEmptyAndUpdatesByNumberFromURL(t *testing.T)
 			stdout: fmt.Sprintf(`[{"web_url":%q},{"web_url":"https://gitlab.example.com/group/project/-/merge_requests/99"}]`+"\n", url),
 		},
 		"glab mr view 42 --output json": {
-			stdout: fmt.Sprintf(`{"iid":42,"title":"existing","web_url":%q}`+"\n", url),
+			stdout: fmt.Sprintf(`{"iid":42,"title":"existing","description":"prior","web_url":%q,"state":"opened","target_branch":"main"}`+"\n", url),
 		},
 		"glab mr update 42 --title updated --description body": {
 			stdout: "updated\n",
@@ -250,6 +250,12 @@ func TestFindPRWithoutIIDKeepsNumberEmptyAndUpdatesByNumberFromURL(t *testing.T)
 	}
 	if pr.URL != url {
 		t.Fatalf("FindPR() URL = %q, want %q", pr.URL, url)
+	}
+	if state, err := host.GetPRState(context.Background(), pr); err != nil || state != scm.PRStateOpen || pr.BaseBranch != "main" {
+		t.Fatalf("URL-only MR state = %q, base = %q, err = %v", state, pr.BaseBranch, err)
+	}
+	if content, err := host.GetPRContent(context.Background(), pr); err != nil || content.Body != "prior" {
+		t.Fatalf("URL-only MR content = %+v, err = %v", content, err)
 	}
 
 	updated, err := host.UpdatePR(context.Background(), pr, scm.PRContent{Title: "updated", Body: "body"})

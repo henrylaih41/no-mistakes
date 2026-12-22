@@ -141,7 +141,7 @@ func TestFindOpenPRBySourceAndDestinationBranchFiltersSourceRepo(t *testing.T) {
 		}
 		gotQ = r.URL.Query().Get("q")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"values":[{"id":42,"links":{"html":{"href":"https://bitbucket.org/test/repo/pull-requests/42"}}}]}`))
+		_, _ = w.Write([]byte(`{"values":[{"id":41,"state":"DECLINED"},{"id":42,"state":"OPEN"},{"id":42,"state":"OPEN"},{"id":43,"state":"MERGED"}]}`))
 	}))
 	defer server.Close()
 
@@ -154,12 +154,12 @@ func TestFindOpenPRBySourceAndDestinationBranchFiltersSourceRepo(t *testing.T) {
 		},
 	}
 
-	pr, err := client.FindOpenPRBySourceBranch(context.Background(), repo, "feature", "main")
+	pr, err := NewHost(client, repo, false).FindPR(context.Background(), "feature", "main")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pr == nil || pr.ID != 42 {
-		t.Fatalf("pr = %#v, want id 42", pr)
+	if pr == nil || pr.Number != "42" || pr.HasOtherOpen {
+		t.Fatalf("pr = %#v, want only open PR 42", pr)
 	}
 	if gotQ != `source.branch.name="feature" AND source.repository.full_name="test/repo" AND destination.branch.name="main" AND state="OPEN"` {
 		t.Fatalf("q = %q, want source repo and destination branch filters", gotQ)
@@ -231,15 +231,15 @@ func TestFindOpenPRBySourceBranchRejectsInvalidResponse(t *testing.T) {
 				},
 			}
 
-			pr, err := client.FindOpenPRBySourceBranch(context.Background(), repo, "feature", "main")
+			pr, err := NewHost(client, repo, false).FindPR(context.Background(), "feature", "main")
 			if err == nil {
-				t.Fatal("FindOpenPRBySourceBranch() error = nil, want response error")
+				t.Fatal("FindPR() error = nil, want response error")
 			}
 			if !strings.Contains(err.Error(), "Bitbucket") {
-				t.Fatalf("FindOpenPRBySourceBranch() error = %v, want provider parse context", err)
+				t.Fatalf("FindPR() error = %v, want provider parse context", err)
 			}
 			if pr != nil {
-				t.Fatalf("FindOpenPRBySourceBranch() = %#v, want nil", pr)
+				t.Fatalf("FindPR() = %#v, want nil", pr)
 			}
 		})
 	}

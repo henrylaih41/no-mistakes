@@ -176,7 +176,7 @@ func TestPRStep_PrefersPersistedPRWhenFindPRReturnsSibling(t *testing.T) {
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
 	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/99", "epic/feature")
-	env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"develop"}]`)
+	env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"develop","headRefName":"feature","isCrossRepository":false}]`)
 
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
