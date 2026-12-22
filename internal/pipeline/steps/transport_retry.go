@@ -88,12 +88,12 @@ func isTransportError(err error) bool {
 // with transportBackoff. attempt receives a context bounded by
 // transportAttemptTimeout.
 //
-// A transport error can arrive after the remote already accepted the work, so
-// after each backoff landed (when non-nil) is asked whether the attempt took
-// effect; if it did, the retry is skipped and the call succeeds. A landed
-// error means unknown, never "not landed": no new attempt runs, the backoff
-// slot is spent, and landed is asked again after the next one. When the
-// budget is spent the last attempt's error is returned.
+// A transport error can arrive after the remote accepted the work. After
+// each backoff, landed (when set) checks whether the attempt took effect.
+// Success avoids a duplicate write. A publication refusal from either call
+// stops retries immediately. Other lookup errors leave the result unknown,
+// so the next backoff leads to another lookup without repeating the write.
+// When the budget runs out, the last attempt's error is returned.
 func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx context.Context) error, landed func(ctx context.Context) (bool, error)) error {
 	attempts := len(transportBackoff) + 1
 	var err error

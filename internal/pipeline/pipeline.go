@@ -166,9 +166,9 @@ type StepOutcome struct {
 	// FixSummary, when non-empty, records the result of a fix attempt.
 	FixSummary      string
 	RepairPublished bool
-	// ReviewApprovedHeadSHA is set only by a successfully executed full review
-	// round. The executor durably records it only when the review step actually
-	// completes, never while that outcome is parked or after a failed round.
+	// ReviewApprovedHeadSHA is the commit examined by a full review round.
+	// The executor saves it with ReviewBase for recovery, even at a parked
+	// gate. The run approves that commit only when Review completes successfully.
 	ReviewApprovedHeadSHA string
 	ReviewBase            db.ReviewBase
 

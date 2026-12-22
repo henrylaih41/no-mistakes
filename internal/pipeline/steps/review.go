@@ -690,10 +690,6 @@ Fix-round provenance:
 `, fromSHA, toSHA)
 }
 
-// approvedReviewOutcome captures the immutable commit examined by this full
-// review round. The executor persists it only if this outcome ultimately
-// completes the review step, so parked, failed, skipped, and superseded rounds
-// cannot gain or advance approval authority.
 func approvedReviewOutcome(reviewTargetSHA string, base db.ReviewBase, outcome *pipeline.StepOutcome) (*pipeline.StepOutcome, error) {
 	outcome.ReviewApprovedHeadSHA = reviewTargetSHA
 	outcome.ReviewBase = base
