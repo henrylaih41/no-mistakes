@@ -670,7 +670,7 @@ func TestAttestHeadBeforePush_SavedGitHubSource(t *testing.T) {
 		name, list, source, base, override, wantError string
 	}{
 		{"listed contributor", listed, foreign, "main", "", ""},
-		{"unlisted contributor with override", "[]", foreign, "main", "main", ""},
+		{"sibling appears after pre-push lookup under override", "[]", foreign, "main", "main", "refusing to update another"},
 		{"direct push", "[]", foreign, "feature", "", ""},
 		{"direct push with override", listed, foreign, "main", "feature", ""},
 		{"different sibling under override", sibling, foreign, "main", "main", "refusing to update another"},
@@ -688,8 +688,8 @@ func TestAttestHeadBeforePush_SavedGitHubSource(t *testing.T) {
 			}
 			sctx.Run.PRURL = strptr(saved)
 			env, logFile := fakeGHWithBase(t, saved, "main")
-			sctx.Env = append(env, "FAKE_CLI_PR_LIST_JSON="+tc.list, "FAKE_CLI_PR_STATE_JSON="+tc.source,
-				"FAKE_CLI_PR_BODY="+compliantPipelineBody(t, base))
+			env = append(env, "FAKE_CLI_PR_STATE_JSON="+tc.source, "FAKE_CLI_PR_BODY="+compliantPipelineBody(t, base))
+			sctx.Env = append(env, "FAKE_CLI_PR_LIST_JSON="+tc.list)
 			err := attestHeadBeforePush(sctx, head, nil)
 			if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("pre-push error = %v, want %q", err, tc.wantError)
@@ -702,6 +702,9 @@ func TestAttestHeadBeforePush_SavedGitHubSource(t *testing.T) {
 			if tc.wantError != "" {
 				if runPRURL(sctx) != saved || stored.PRURL == nil || *stored.PRURL != saved {
 					t.Fatal("refusal lost the saved identity")
+				}
+				if tc.override != "" {
+					sctx.Env = append(env, "FAKE_CLI_PR_LIST_JSON="+sibling)
 				}
 				if _, err := (&PRStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), tc.wantError) {
 					t.Fatalf("PR step error = %v, want %q", err, tc.wantError)

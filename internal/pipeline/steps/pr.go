@@ -379,7 +379,7 @@ func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host
 		return nil, sctx.DB.ClearRunPR(sctx.Run)
 	}
 	if state == scm.PRStateOpen {
-		if discovered != nil && runPRBaseBranch(sctx) != "" {
+		if runPRBaseBranch(sctx) != "" {
 			return nil, fmt.Errorf("persisted pull request %s has a different source, refusing to update another pull request", owned)
 		}
 		return discovered, sctx.DB.ClearRunPR(sctx.Run)
