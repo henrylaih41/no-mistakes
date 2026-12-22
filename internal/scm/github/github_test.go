@@ -791,7 +791,7 @@ func TestGetPRContentReadsTitleAndBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr view 42 --repo test/repo --json title,body,baseRefName": {stdout: string(encoded) + "\n"},
+		"gh pr view 42 --repo test/repo --json title,body,baseRefName,state": {stdout: string(encoded) + "\n"},
 	}), nil, "", "test/repo")
 
 	pr := &scm.PR{Number: "42", BaseBranch: "main"}
@@ -801,6 +801,29 @@ func TestGetPRContentReadsTitleAndBody(t *testing.T) {
 	}
 	if got.Title != "fix: restamp" || got.Body != body || pr.BaseBranch != "integration" {
 		t.Fatalf("GetPRContent() = %+v, base = %q", got, pr.BaseBranch)
+	}
+}
+
+func TestGetPRContentPreservesTerminalStateForPublication(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"CLOSED", "MERGED", "OPEN"} {
+		host := New(githubTestCmdFactory(map[string]githubTestResponse{
+			"gh pr view 42 --repo test/repo --json title,body,baseRefName,state": {
+				stdout: fmt.Sprintf(`{"title":"Title","body":"Body","baseRefName":"main","state":%q}`, state),
+			},
+		}), nil, "", "test/repo")
+		pr := &scm.PR{Number: "42", ReviewedBaseBranch: "main"}
+		content, err := host.GetPRContent(context.Background(), pr)
+		if err != nil || content.Body != "Body" {
+			t.Fatalf("read %s PR = %+v, %v", state, content, err)
+		}
+		wantErr := scm.ErrPRNotOpen
+		if state == "OPEN" {
+			wantErr = nil
+		}
+		if err := pr.CheckTarget(); !errors.Is(err, wantErr) {
+			t.Fatalf("publication check for %s PR = %v", state, err)
+		}
 	}
 }
 
@@ -1438,8 +1461,8 @@ func TestFindPRFiltersByBaseBranch(t *testing.T) {
 	t.Parallel()
 
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr list --head feature/refactor --base release/1.0 --state open --json number,url,baseRefName": {
-			stdout: `[{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"release/1.0"}]` + "\n",
+		"gh pr list --head feature/refactor --base release/1.0 --state open --json number,url,baseRefName,isCrossRepository": {
+			stdout: `[{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"release/1.0","isCrossRepository":false}]` + "\n",
 		},
 	}), nil, "", "")
 
@@ -1455,6 +1478,32 @@ func TestFindPRFiltersByBaseBranch(t *testing.T) {
 	}
 	if pr.URL != "https://github.example.com/org/repo/pull/42" {
 		t.Fatalf("FindPR() URL = %q, want matching base PR", pr.URL)
+	}
+}
+
+func TestFindPRCountsOnlyDistinctSameRepositoryHeads(t *testing.T) {
+	t.Parallel()
+	const fork = `{"number":40,"url":"https://github.com/test/repo/pull/40","baseRefName":"main","isCrossRepository":true}`
+	const local = `{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration","isCrossRepository":false}`
+	const other = `{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"release","isCrossRepository":false}`
+	for _, tc := range []struct {
+		entries   string
+		wantLocal bool
+		wantOther bool
+	}{
+		{fork, false, false},
+		{fork + "," + local + "," + local, true, false},
+		{local + "," + fork + "," + other, true, true},
+	} {
+		host := New(githubTestCmdFactory(map[string]githubTestResponse{
+			"gh pr list --head integration --repo test/repo --state open --json number,url,baseRefName,isCrossRepository": {
+				stdout: "[" + tc.entries + "]",
+			},
+		}), nil, "", "test/repo")
+		pr, err := host.FindPR(context.Background(), "integration", "")
+		if err != nil || (pr != nil) != tc.wantLocal || pr != nil && (pr.Number != "42" || pr.HasOtherOpen != tc.wantOther) {
+			t.Fatalf("FindPR(%s) = %+v, %v", tc.entries, pr, err)
+		}
 	}
 }
 
@@ -1482,8 +1531,8 @@ func TestFindPRForkUsesBareHeadAndFiltersOwner(t *testing.T) {
 	if pr == nil {
 		t.Fatal("FindPR() = nil, want fork PR")
 	}
-	if pr.Number != "42" {
-		t.Fatalf("FindPR() number = %q, want 42", pr.Number)
+	if pr.Number != "42" || pr.HasOtherOpen {
+		t.Fatalf("FindPR() = %+v, want only fork PR 42", pr)
 	}
 	if pr.URL != "https://github.com/parent/repo/pull/42" {
 		t.Fatalf("FindPR() URL = %q, want fork-owned parent PR", pr.URL)
@@ -1494,7 +1543,7 @@ func TestFindPRReturnsCLIError(t *testing.T) {
 	t.Parallel()
 
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName": {
+		"gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName,isCrossRepository": {
 			stderr: "api unavailable\n",
 			code:   1,
 		},
@@ -1516,7 +1565,7 @@ func TestFindPRRejectsURLForDifferentRepository(t *testing.T) {
 	t.Parallel()
 
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr list --head feature/refactor --base main --repo parent/repo --state open --json number,url,baseRefName": {
+		"gh pr list --head feature/refactor --base main --repo parent/repo --state open --json number,url,baseRefName,isCrossRepository": {
 			stdout: `[{"number":42,"url":"https://github.com/other/repo/pull/42","baseRefName":"main"}]` + "\n",
 		},
 	}), nil, "github.com", "parent/repo")
@@ -1536,7 +1585,7 @@ func TestFindPRRejectsURLForDifferentRepository(t *testing.T) {
 func TestFindPRReturnsJSONError(t *testing.T) {
 	t.Parallel()
 
-	const findPRListCommand = "gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName"
+	const findPRListCommand = "gh pr list --head feature/refactor --base main --state open --json number,url,baseRefName,isCrossRepository"
 	valid := `{"number":42,"url":"https://github.example.com/org/repo/pull/42","baseRefName":"main"}`
 	for _, output := range []string{
 		"[{\n",
@@ -1939,7 +1988,7 @@ func TestGetPRContentRequiresExplicitStrings(t *testing.T) {
 	for _, payload := range []string{`{}`, `null`, `{"title":"Author"}`, `{"body":"Author text"}`, `{"title":"Author","body":null}`, `{"title":null,"body":"Author text"}`, `{"title":"Author","body":42}`, `{"title":false,"body":"text"}`, `[]`, `{"title":`} {
 		t.Run(payload, func(t *testing.T) {
 			host := New(githubTestCmdFactory(map[string]githubTestResponse{
-				"gh pr view 42 --repo test/repo --json title,body,baseRefName": {stdout: payload},
+				"gh pr view 42 --repo test/repo --json title,body,baseRefName,state": {stdout: payload},
 			}), nil, "", "test/repo")
 			got, err := host.GetPRContent(context.Background(), &scm.PR{Number: "42"})
 			if err == nil || got != (scm.PRContent{}) {
@@ -1948,7 +1997,7 @@ func TestGetPRContentRequiresExplicitStrings(t *testing.T) {
 		})
 	}
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr view 42 --repo test/repo --json title,body,baseRefName": {stdout: `{"title":"Author title","body":""}`},
+		"gh pr view 42 --repo test/repo --json title,body,baseRefName,state": {stdout: `{"title":"Author title","body":""}`},
 	}), nil, "", "test/repo")
 	pr := &scm.PR{Number: "42", BaseBranch: "integration", ReviewedBaseBranch: "main"}
 	got, err := host.GetPRContent(context.Background(), pr)

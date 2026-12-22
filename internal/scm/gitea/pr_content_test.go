@@ -49,3 +49,14 @@ func TestPRRawContentKeepsTheFailureText(t *testing.T) {
 		t.Fatalf("error = %v, want the tea stderr", err)
 	}
 }
+
+func TestPRRawContentReportsClosedState(t *testing.T) {
+	t.Parallel()
+	h := New(giteaTestCmdFactory(map[string]giteaTestResponse{
+		"tea api --login work /repos/owner/repo/pulls/7": {stdout: `{"number":7,"state":"closed","title":"Human","body":"body"}`},
+	}), nil, "gitea.example.com", "work", "owner/repo")
+	pr := &scm.PR{Number: "7"}
+	if content, err := h.GetPRContent(context.Background(), pr); err != nil || content.Body != "body" || pr.State != scm.PRStateClosed {
+		t.Fatalf("content = %+v, state = %q, err = %v", content, pr.State, err)
+	}
+}

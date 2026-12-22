@@ -54,3 +54,13 @@ func TestPRRawContentRejectsUnprovenResponses(t *testing.T) {
 		t.Fatal("accepted failed transport")
 	}
 }
+
+func TestPRRawContentReportsCompletedState(t *testing.T) {
+	t.Parallel()
+	var calls []capturedCmd
+	h := newCapturingHost(&calls, azdoTestResponse{stdout: `{"pullRequestId":7,"status":"completed","title":"Human","description":"body"}`})
+	pr := &scm.PR{Number: "7"}
+	if content, err := h.GetPRContent(context.Background(), pr); err != nil || content.Body != "body" || pr.State != scm.PRStateMerged {
+		t.Fatalf("content = %+v, state = %q, err = %v", content, pr.State, err)
+	}
+}

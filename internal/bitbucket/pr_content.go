@@ -31,11 +31,14 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if err := h.client.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/%d", repoPRPath(h.repo), id), nil, nil, &raw); err != nil {
 		return scm.PRContent{}, err
 	}
-	if raw.ID != id || strings.TrimSpace(raw.Title) == "" || raw.Summary == nil || raw.Summary.Raw == nil {
-		return scm.PRContent{}, fmt.Errorf("Bitbucket pull: incomplete or mismatched raw content")
+	if raw.ID == id {
+		pr.State = normalizePRState(raw.State)
+		if strings.TrimSpace(raw.Title) != "" && raw.Summary != nil && raw.Summary.Raw != nil {
+			pr.ObserveBaseBranch(raw.Destination.Branch.Name)
+			return scm.PRContent{Title: raw.Title, Body: *raw.Summary.Raw}, nil
+		}
 	}
-	pr.ObserveBaseBranch(raw.Destination.Branch.Name)
-	return scm.PRContent{Title: raw.Title, Body: *raw.Summary.Raw}, nil
+	return scm.PRContent{}, fmt.Errorf("Bitbucket pull: incomplete or mismatched raw content")
 }
 
 var _ scm.PRContentReader = (*Host)(nil)

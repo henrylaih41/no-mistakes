@@ -49,6 +49,16 @@ func TestPRRawContentRejectsUnprovenResponses(t *testing.T) {
 	}
 }
 
+func TestPRRawContentReportsMergeState(t *testing.T) {
+	t.Parallel()
+	raw := `{"status":200,"data":{"number":42,"state":"closed","merged":true,"title":"Human","body":"body"}}`
+	h := newTestHost(&fakeRecorder{responses: []fakeResponse{{stdout: raw}}})
+	pr := &scm.PR{Number: "42", URL: testPRURL}
+	if content, err := h.GetPRContent(context.Background(), pr); err != nil || content.Body != "body" || pr.State != scm.PRStateMerged {
+		t.Fatalf("content = %+v, state = %q, err = %v", content, pr.State, err)
+	}
+}
+
 func TestFindPRWithEmptyBaseMatchesAnyBase(t *testing.T) {
 	t.Parallel()
 	r := &fakeRecorder{responses: []fakeResponse{{stdout: `{"found":true,"pull_request":` + pullJSON("open", false, testHeadSHA) + `,"search_info":{"complete":true,"pages":1,"fetched":1,"total":1}}`}}}

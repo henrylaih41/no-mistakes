@@ -99,6 +99,23 @@ type PR struct {
 	// later configuration change.
 	BaseBranch         string
 	ReviewedBaseBranch string
+	State              PRState
+	HasOtherOpen       bool
+}
+
+func SelectOpenPR(first, candidate *PR) *PR {
+	if candidate.State.Terminal() {
+		return first
+	}
+	if first == nil {
+		return candidate
+	}
+	distinct := first.Number != candidate.Number
+	if first.Number == "" || candidate.Number == "" {
+		distinct = !strings.EqualFold(strings.TrimRight(first.URL, "/"), strings.TrimRight(candidate.URL, "/"))
+	}
+	first.HasOtherOpen = first.HasOtherOpen || distinct
+	return first
 }
 
 func (pr *PR) ObserveBaseBranch(base string) {
@@ -108,8 +125,12 @@ func (pr *PR) ObserveBaseBranch(base string) {
 }
 
 var ErrPRTargetMismatch = errors.New("pull request target mismatch")
+var ErrPRNotOpen = errors.New("pull request is no longer open")
 
 func (pr *PR) CheckTarget() error {
+	if pr.State.Terminal() {
+		return fmt.Errorf("%w: %s is %s", ErrPRNotOpen, pr.Description(), strings.ToLower(string(pr.State)))
+	}
 	actual := strings.TrimSpace(pr.BaseBranch)
 	reviewed := strings.TrimSpace(pr.ReviewedBaseBranch)
 	if actual != "" && reviewed != "" && actual != reviewed {
@@ -145,6 +166,17 @@ const (
 	PRStateMerged PRState = "MERGED"
 	PRStateClosed PRState = "CLOSED"
 )
+
+func (s PRState) Terminal() bool {
+	return s == PRStateClosed || s == PRStateMerged
+}
+
+func PullState(state string, merged bool) PRState {
+	if merged {
+		return PRStateMerged
+	}
+	return PRState(strings.ToUpper(strings.TrimSpace(state)))
+}
 
 // MergeableState is the normalized merge-conflict status of a PR.
 type MergeableState string

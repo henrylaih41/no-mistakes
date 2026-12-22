@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -224,7 +225,7 @@ func TestFindPRWithoutIIDKeepsNumberEmptyAndUpdatesByNumberFromURL(t *testing.T)
 	url := "https://gitlab.example.com/group/project/-/merge_requests/42"
 	host := New(gitlabTestCmdFactory(map[string]gitlabTestResponse{
 		"glab mr list --source-branch " + branch + " --target-branch main --output json": {
-			stdout: fmt.Sprintf(`[{"web_url":%q}]`+"\n", url),
+			stdout: fmt.Sprintf(`[{"web_url":%q},{"web_url":"https://gitlab.example.com/group/project/-/merge_requests/99"}]`+"\n", url),
 		},
 		"glab mr view 42 --output json": {
 			stdout: fmt.Sprintf(`{"iid":42,"title":"existing","web_url":%q}`+"\n", url),
@@ -243,6 +244,9 @@ func TestFindPRWithoutIIDKeepsNumberEmptyAndUpdatesByNumberFromURL(t *testing.T)
 	}
 	if pr.Number != "" {
 		t.Fatalf("FindPR() number = %q, want empty", pr.Number)
+	}
+	if !pr.HasOtherOpen {
+		t.Fatal("missing second open MR without an IID")
 	}
 	if pr.URL != url {
 		t.Fatalf("FindPR() URL = %q, want %q", pr.URL, url)
@@ -915,6 +919,34 @@ func TestUpdatePRStopsWhenTitleReadConfirmsNewTarget(t *testing.T) {
 	_, err := host.UpdatePR(context.Background(), pr, scm.PRContent{Title: "fix", Body: "body"})
 	if err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "rerun --base-branch 'main'") {
 		t.Fatalf("expected target mismatch before editing, got %v", err)
+	}
+}
+
+func TestUpdatePRChecksStateOnTitleRead(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"opened", "closed", "merged"} {
+		t.Run(state, func(t *testing.T) {
+			commands := gitlabTestCmdFactory(map[string]gitlabTestResponse{
+				"glab mr view 9 --output json":                           {stdout: fmt.Sprintf(`{"iid":9,"title":"Draft: fix","target_branch":"main","state":%q}`, state)},
+				"glab mr update 9 --title Draft: fix --description body": {},
+			})
+			edits := 0
+			host := New(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				if len(args) > 1 && args[1] == "update" {
+					edits++
+				}
+				return commands(ctx, name, args...)
+			}, nil, "", "")
+			pr := &scm.PR{Number: "9", ReviewedBaseBranch: "main"}
+			_, err := host.UpdatePR(context.Background(), pr, scm.PRContent{Title: "fix", Body: "body"})
+			if state == "opened" {
+				if err != nil || edits != 1 {
+					t.Fatalf("open MR edits = %d, err = %v", edits, err)
+				}
+			} else if !errors.Is(err, scm.ErrPRNotOpen) || edits != 0 {
+				t.Fatalf("terminal MR edits = %d, err = %v", edits, err)
+			}
+		})
 	}
 }
 

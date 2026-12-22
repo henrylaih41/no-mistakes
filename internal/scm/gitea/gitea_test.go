@@ -153,7 +153,9 @@ func TestFindPRMatchesByHeadBranch(t *testing.T) {
 	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
 		"tea pulls list --repo owner/repo --login work --fields index,title,state,url,head,base --output json": {
 			stdout: `[{"index":"3","title":"other","state":"open","url":"https://gitea.example.com/owner/repo/pulls/3","head":"other-branch","base":"main"},` +
-				`{"index":"7","title":"mine","state":"open","url":"https://gitea.example.com/owner/repo/pulls/7","head":"feature/x","base":"main"}]`,
+				`{"index":"7","title":"mine","state":"open","url":"https://gitea.example.com/owner/repo/pulls/7","head":"feature/x","base":"main"},` +
+				`{"index":"8","state":"closed","head":"feature/x","base":"main"},` +
+				`{"index":"9","state":"open","head":"feature/x","base":"release"}]`,
 		},
 	}), nil, "gitea.example.com", "work", "owner/repo")
 
@@ -169,6 +171,13 @@ func TestFindPRMatchesByHeadBranch(t *testing.T) {
 	}
 	if pr.BaseBranch != "main" {
 		t.Fatalf("FindPR() BaseBranch = %q, want main", pr.BaseBranch)
+	}
+	if pr.HasOtherOpen {
+		t.Fatal("counted closed or unrelated PR as a second match")
+	}
+	pr, err = host.FindPR(context.Background(), "feature/x", "")
+	if err != nil || pr == nil || pr.Number != "7" || !pr.HasOtherOpen {
+		t.Fatalf("branch-only listing = %+v, err = %v", pr, err)
 	}
 }
 

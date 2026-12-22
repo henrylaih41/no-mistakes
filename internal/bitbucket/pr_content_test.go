@@ -83,3 +83,16 @@ func TestPRRawContentRejectsUnprovenResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestPRRawContentReportsDeclinedState(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"id":7,"state":"DECLINED","title":"Human","summary":{"raw":"body"}}`)
+	}))
+	defer server.Close()
+	h := NewHost(&Client{baseURL: server.URL, httpClient: server.Client()}, RepoRef{Workspace: "owner", RepoSlug: "repo"}, false)
+	pr := &scm.PR{Number: "7"}
+	if content, err := h.GetPRContent(context.Background(), pr); err != nil || content.Body != "body" || pr.State != scm.PRStateClosed {
+		t.Fatalf("content = %+v, state = %q, err = %v", content, pr.State, err)
+	}
+}

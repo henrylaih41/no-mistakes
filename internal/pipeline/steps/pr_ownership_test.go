@@ -263,30 +263,43 @@ func TestPROwnershipUpdateRetryNeverOverwritesAnEditMadeDuringBackoff(t *testing
 func TestPROwnershipRetargetBeforeWriteOrRetryStopsPublication(t *testing.T) {
 	fastTransportRetry(t, time.Minute)
 	content, appendix := ownedFixture(t)
+	prior := compliantPipelineBody(t, testPipelineHeadSHA)
 	for _, tc := range []struct {
 		name       string
-		body       string
+		restamp    bool
+		state      scm.PRState
+		wantErr    error
 		wantWrites int
 	}{
-		{"attestation", compliantPipelineBody(t, testPipelineHeadSHA), 0},
-		{"template retry", content.Body, 1},
+		{"attestation retargeted", true, scm.PRStateOpen, scm.ErrPRTargetMismatch, 0},
+		{"attestation closed", true, scm.PRStateClosed, scm.ErrPRNotOpen, 0},
+		{"template retry retargeted", false, scm.PRStateOpen, scm.ErrPRTargetMismatch, 1},
+		{"template retry merged", false, scm.PRStateMerged, scm.ErrPRNotOpen, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			body := content.Body
+			if tc.restamp {
+				body = prior
+			}
 			pr := &scm.PR{Number: "42", ReviewedBaseBranch: "main", BaseBranch: "main"}
-			host := &flakyWriteHost{ownershipRaceHost: &ownershipRaceHost{body: tc.body, read: func(h *ownershipRaceHost) error {
-				if h.reads == 2 {
+			host := &flakyWriteHost{ownershipRaceHost: &ownershipRaceHost{body: body, read: func(h *ownershipRaceHost) error {
+				if h.reads != 2 {
+					return nil
+				}
+				pr.State = tc.state
+				if tc.state == scm.PRStateOpen {
 					pr.ObserveBaseBranch("integration")
 				}
 				return nil
 			}}}
 			sctx := &pipeline.StepContext{Ctx: context.Background(), Log: func(string) {}}
 			var err error
-			if tc.name == "attestation" {
+			if tc.restamp {
 				err = restampPRAttestation(sctx.Ctx, host, pr, strings.Repeat("cd", 20), nil)
 			} else {
 				err = updateOwnedPR(sctx, host, pr, scm.PRContent(content), "", "", appendix+"\nNew recorded fact.", 0)
 			}
-			if !errors.Is(err, scm.ErrPRTargetMismatch) || host.reads != 2 || host.writes != tc.wantWrites || host.body != tc.body {
+			if !errors.Is(err, tc.wantErr) || host.reads != 2 || host.writes != tc.wantWrites || host.body != body {
 				t.Fatalf("expected refusal after second read, got %v, reads=%d writes=%d body=%q", err, host.reads, host.writes, host.body)
 			}
 		})

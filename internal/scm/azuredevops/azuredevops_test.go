@@ -67,7 +67,8 @@ func TestFindPRReturnsBrowsableURL(t *testing.T) {
 
 	h := newTestHost(map[string]azdoTestResponse{
 		"az repos pr list --source-branch feature --status active --target-branch main --organization " + testOrg + " --project " + testProject + " --repository " + testRepo + " --output json": {
-			stdout: `[{"pullRequestId":42,"status":"active","repository":{"webUrl":"https://dev.azure.com/myorg/myproject/_git/myrepo"}}]` + "\n",
+			stdout: `[{"pullRequestId":42,"status":"active","repository":{"webUrl":"https://dev.azure.com/myorg/myproject/_git/myrepo"}},
+				{"pullRequestId":99,"status":"active","repository":{"name":"myrepo","project":{"name":"myproject"}}}]` + "\n",
 		},
 	})
 
@@ -83,6 +84,9 @@ func TestFindPRReturnsBrowsableURL(t *testing.T) {
 	}
 	if pr.URL != "https://dev.azure.com/myorg/myproject/_git/myrepo/pullrequest/42" {
 		t.Fatalf("FindPR() URL = %q, want browsable pullrequest URL", pr.URL)
+	}
+	if !pr.HasOtherOpen {
+		t.Fatal("missing second active PR")
 	}
 }
 

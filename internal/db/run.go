@@ -507,6 +507,16 @@ func (d *DB) UpdateRunPRURL(id, prURL string) error {
 	return nil
 }
 
+func (d *DB) ClearRunPR(run *Run) error {
+	err := d.sql.QueryRow(`UPDATE runs SET pr_url = NULL, pr_state = 'none', pr_state_observed_at = NULL, updated_at = ?
+		WHERE id = ? RETURNING pr_url, pr_state, pr_state_observed_at`, now(), run.ID).
+		Scan(&run.PRURL, &run.PRState, &run.PRStateObservedAt)
+	if err != nil {
+		return fmt.Errorf("clear run pull request: %w", err)
+	}
+	return nil
+}
+
 // PushBinding records the exact target and commit proven by a successful
 // pipeline-owned push. TargetFingerprint is a one-way digest and must never be
 // a raw URL.

@@ -134,6 +134,7 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		return nil, fmt.Errorf("tea pulls list: invalid JSON output: %s", strings.TrimSpace(string(out)))
 	}
 	base = strings.TrimSpace(base)
+	var first *scm.PR
 	for _, item := range items {
 		if item.Head != branch {
 			continue
@@ -141,9 +142,11 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		if base != "" && item.Base != base {
 			continue
 		}
-		return &scm.PR{Number: item.Index, URL: item.URL, BaseBranch: strings.TrimSpace(item.Base)}, nil
+		first = scm.SelectOpenPR(first, &scm.PR{
+			Number: item.Index, URL: item.URL, BaseBranch: strings.TrimSpace(item.Base), State: normalizeGiteaPRState(item.State),
+		})
 	}
-	return nil, nil
+	return first, nil
 }
 
 func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PRContent) (*scm.PR, error) {

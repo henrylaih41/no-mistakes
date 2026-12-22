@@ -152,15 +152,14 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 	if prs == nil {
 		return nil, errors.New("az repos pr list: parse response: expected array")
 	}
-	if len(prs) == 0 {
-		return nil, nil
-	}
+	var first *scm.PR
 	for i, candidate := range prs {
 		if err := h.validateListedPR(candidate); err != nil {
 			return nil, fmt.Errorf("az repos pr list: parse response: entry %d: %w", i, err)
 		}
+		first = scm.SelectOpenPR(first, h.toPR(&candidate))
 	}
-	return h.toPR(&prs[0]), nil
+	return first, nil
 }
 
 func (h *Host) validateListedPR(candidate azPR) error {
@@ -336,7 +335,9 @@ func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) 
 	}
 	var updated azPR
 	if json.Unmarshal(out, &updated) == nil && strconv.Itoa(updated.PullRequestID) == id {
-		pr.ObserveBaseBranch(h.toPR(&updated).BaseBranch)
+		result := h.toPR(&updated)
+		pr.ObserveBaseBranch(result.BaseBranch)
+		pr.State = result.State
 	}
 	return pr, nil
 }
@@ -346,8 +347,9 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err != nil {
 		return "", err
 	}
-	pr.ObserveBaseBranch(h.toPR(got).BaseBranch)
-	return normalizePRState(got.Status), nil
+	live := h.toPR(got)
+	pr.ObserveBaseBranch(live.BaseBranch)
+	return live.State, nil
 }
 
 func (h *Host) GetChecks(ctx context.Context, pr *scm.PR) ([]scm.Check, error) {
@@ -445,5 +447,6 @@ func (h *Host) toPR(raw *azPR) *scm.PR {
 		Number:     id,
 		URL:        webPRURL(h.org, h.project, h.repo, "", id),
 		BaseBranch: strings.TrimPrefix(strings.TrimSpace(raw.TargetRefName), "refs/heads/"),
+		State:      normalizePRState(raw.Status),
 	}
 }

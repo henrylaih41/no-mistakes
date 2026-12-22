@@ -601,6 +601,13 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 
 	const matchingList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration"}]`
 	const staleList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`
+	sctx.Env = append(env, matchingList, `FAKE_CLI_PR_CONTENT_JSON={"state":"CLOSED","baseRefName":"integration","title":"test"}`)
+	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected a closed PR to stop publication despite the missing body, got %v", err)
+	}
+	if log, err := os.ReadFile(logFile); err != nil || strings.Count(string(log), "--json title,body") != 1 {
+		t.Fatalf("expected a single content read: %s, %v", log, err)
+	}
 	for _, mismatch := range [][]string{
 		{staleList},
 		{matchingList, "FAKE_CLI_PR_BASE=main"},
@@ -655,8 +662,19 @@ func TestAttestHeadBeforePush_DirectPushWithSavedPR(t *testing.T) {
 	t.Parallel()
 	dir, base, head := setupGitRepo(t)
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, base, head, config.Commands{})
-	sctx.Run.PRBaseBranch = strptr("feature")
-	sctx.Run.PRURL = strptr("https://github.com/test/repo/pull/42")
+	const saved = "https://github.com/test/repo/pull/42"
+	priorID := sctx.Run.ID
+	if err := sctx.DB.UpdateRunPRURL(priorID, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := sctx.DB.UpdateRunPRState(priorID, "merged"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := sctx.DB.InsertRunWithIntent(sctx.Repo.ID, sctx.Run.Branch, head, base, nil, "feature")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx.Run = run
 	recordReviewApproval(t, sctx, head)
 	const listed = `[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"feature"}]`
 	for _, tc := range []struct {
@@ -670,18 +688,48 @@ func TestAttestHeadBeforePush_DirectPushWithSavedPR(t *testing.T) {
 		{"open with newer target", "OPEN", listed, "", "rerun --base-branch 'main'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if err := sctx.DB.UpdateRunPRURL(run.ID, saved); err != nil {
+				t.Fatal(err)
+			}
+			current, err := sctx.DB.GetRun(run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sctx.Run = current
+			sctx.OnPRMerged = func(context.Context, string) { t.Error("unexpected merge notification") }
 			logFile := filepath.Join(t.TempDir(), "gh.log")
 			sctx.Env = append(fakeCIGH(t, tc.state, "[]"), "FAKE_CLI_LOG="+logFile,
 				"FAKE_CLI_PR_LIST_JSON="+tc.list, "FAKE_CLI_PR_BASE=main", "FAKE_CLI_STATE_ERR="+tc.stateErr)
-			err := attestHeadBeforePush(sctx, head, nil)
+			err = attestHeadBeforePush(sctx, head, nil)
 			if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("direct push error = %v, want %q", err, tc.wantError)
+			}
+			if err == nil {
+				if out, err := (&CIStep{}).Execute(sctx); err != nil || !out.Skipped || out.SkipReason != "no PR URL found" {
+					t.Fatalf("CI should skip the stale PR: %+v, %v", out, err)
+				}
+			}
+			stored, err := sctx.DB.GetRun(run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range []*db.Run{sctx.Run, stored} {
+				if tc.wantError == "" {
+					if r.PRURL != nil || r.PRState == nil || *r.PRState != "none" || r.PRStateObservedAt != nil {
+						t.Fatalf("stale PR survived direct push: %+v", r)
+					}
+				} else if r.PRURL == nil || *r.PRURL != saved || r.PRState == nil || *r.PRState != "open" || r.PRStateObservedAt == nil {
+					t.Fatalf("refusal changed the saved PR: %+v", r)
+				}
 			}
 			log, err := os.ReadFile(logFile)
 			if err != nil || !strings.Contains(string(log), "--json state") || strings.Contains(string(log), "--json title,body") || strings.Contains(string(log), "pr edit") {
 				t.Fatalf("expected state lookup without a content read or edit: %s, %v", log, err)
 			}
 		})
+	}
+	if prior, err := sctx.DB.GetRun(priorID); err != nil || prior == nil || prior.PRURL == nil || *prior.PRURL != saved || prior.PRState == nil || *prior.PRState != "merged" {
+		t.Fatalf("prior run lost its merge: %+v, %v", prior, err)
 	}
 }
 
@@ -957,7 +1005,8 @@ func TestPushStep_DoesNotMintAttestation(t *testing.T) {
 	}
 }
 
-func TestPushStep_ChecksOpenPRForDirectPush(t *testing.T) {
+func setupIntegrationPublication(t *testing.T) (*pipeline.StepContext, string) {
+	t.Helper()
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
 	dir, baseSHA, head := setupGitRepo(t)
@@ -965,8 +1014,14 @@ func TestPushStep_ChecksOpenPRForDirectPush(t *testing.T) {
 	gitCmd(t, dir, "push", "origin", "main", "main:integration")
 	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, head, config.Commands{})
 	sctx.Config.PR.BaseBranch = "integration"
-	sctx.Run.Branch = "refs/heads/integration"
 	setupGateMirror(t, sctx)
+	return sctx, upstream
+}
+
+func TestPushStep_ChecksOpenPRForDirectPush(t *testing.T) {
+	sctx, upstream := setupIntegrationPublication(t)
+	baseSHA, head := sctx.Run.BaseSHA, sctx.Run.HeadSHA
+	sctx.Run.Branch = "refs/heads/integration"
 	recordReviewApproval(t, sctx, head)
 	logFile := filepath.Join(t.TempDir(), "gh.log")
 	env := append(fakeCIGH(t, "OPEN", "[]"), "FAKE_CLI_LOG="+logFile)
@@ -1001,15 +1056,41 @@ func TestPushStep_ChecksOpenPRForDirectPush(t *testing.T) {
 	}
 }
 
+func TestPushStep_DirectPushAfterListedPRCloses(t *testing.T) {
+	sctx, upstream := setupIntegrationPublication(t)
+	sctx.Run.Branch = "refs/heads/integration"
+	recordReviewApproval(t, sctx, sctx.Run.HeadSHA)
+	const saved = "https://github.com/test/repo/pull/42"
+	if err := sctx.DB.UpdateRunPRURL(sctx.Run.ID, saved); err != nil {
+		t.Fatal(err)
+	}
+	sctx.Run.PRURL = strptr(saved)
+	logFile := filepath.Join(t.TempDir(), "gh.log")
+	env := append(fakeCIGH(t, "CLOSED", "[]"), "FAKE_CLI_LOG="+logFile)
+	const list = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main","isCrossRepository":false},{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"release","isCrossRepository":%t}]`
+	sctx.Env = append(env, fmt.Sprintf(list, false))
+	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "another open pull request") {
+		t.Fatalf("expected refusal for second open PR, got %v", err)
+	}
+	if got := gitCmd(t, upstream, "rev-parse", "integration"); got != sctx.Run.BaseSHA {
+		t.Fatalf("second PR advanced to %s", got)
+	}
+	sctx.Env = append(env, fmt.Sprintf(list, true))
+	if _, err := (&PushStep{}).Execute(sctx); err != nil {
+		t.Fatalf("unrelated fork blocked direct push: %v", err)
+	}
+	if got := gitCmd(t, upstream, "rev-parse", "integration"); got != sctx.Run.HeadSHA {
+		t.Fatalf("direct push published %s, want %s", got, sctx.Run.HeadSHA)
+	}
+	if log, err := os.ReadFile(logFile); err != nil || strings.Contains(string(log), "pr edit") || strings.Contains(string(log), "pr create") {
+		t.Fatalf("unexpected PR write: %s, %v", log, err)
+	}
+}
+
 func TestPublicationRequiresRecordedBranchForApprovedHead(t *testing.T) {
-	upstream := t.TempDir()
-	gitCmd(t, upstream, "init", "--bare")
-	dir, baseSHA, head := setupGitRepo(t)
-	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	gitCmd(t, dir, "push", "origin", "main", "main:feature", "main:integration")
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, head, config.Commands{})
-	sctx.Config.PR.BaseBranch = "integration"
-	setupGateMirror(t, sctx)
+	sctx, upstream := setupIntegrationPublication(t)
+	baseSHA, head := sctx.Run.BaseSHA, sctx.Run.HeadSHA
+	gitCmd(t, sctx.WorkDir, "push", "origin", "main:feature")
 	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "integration")
 	sctx.Env = env
 	if err := sctx.DB.UpdateRunReviewApprovedHeadSHA(sctx.Run.ID, head); err != nil {

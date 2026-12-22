@@ -45,6 +45,8 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 		Number int     `json:"number"`
 		Title  string  `json:"title"`
 		Body   *string `json:"body"`
+		State  string  `json:"state"`
+		Merged bool    `json:"merged"`
 		Base   struct {
 			Ref string `json:"ref"`
 		} `json:"base"`
@@ -52,11 +54,14 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return scm.PRContent{}, fmt.Errorf("parse tea raw pull: %w", err)
 	}
-	if raw.Number != number || strings.TrimSpace(raw.Title) == "" || raw.Body == nil {
-		return scm.PRContent{}, fmt.Errorf("tea api pull: incomplete or mismatched raw content")
+	if raw.Number == number {
+		pr.State = scm.PullState(raw.State, raw.Merged)
+		if strings.TrimSpace(raw.Title) != "" && raw.Body != nil {
+			pr.ObserveBaseBranch(raw.Base.Ref)
+			return scm.PRContent{Title: raw.Title, Body: *raw.Body}, nil
+		}
 	}
-	pr.ObserveBaseBranch(raw.Base.Ref)
-	return scm.PRContent{Title: raw.Title, Body: *raw.Body}, nil
+	return scm.PRContent{}, fmt.Errorf("tea api pull: incomplete or mismatched raw content")
 }
 
 var _ scm.PRContentReader = (*Host)(nil)

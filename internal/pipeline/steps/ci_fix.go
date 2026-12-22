@@ -911,7 +911,7 @@ func restampPRAttestationWithSteps(sctx *pipeline.StepContext, host scm.Host, pr
 			}
 			return nil
 		}
-		if errors.Is(err, scm.ErrPRTargetMismatch) {
+		if isPublicationRefusal(err) {
 			return err
 		}
 		lastErr = err

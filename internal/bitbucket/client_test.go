@@ -171,7 +171,7 @@ func TestFindOpenPRBySourceBranchCanonicalizesForeignHTMLLink(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"values":[{"id":42,"destination":{"branch":{"name":"integration"}},"links":{"html":{"href":"https://bitbucket.org/other/repo/pull-requests/99"}}}]}`))
+		_, _ = w.Write([]byte(`{"values":[{"id":42,"destination":{"branch":{"name":"integration"}},"links":{"html":{"href":"https://bitbucket.org/other/repo/pull-requests/99"}}},{"id":99,"state":"OPEN"}]}`))
 	}))
 	defer server.Close()
 
@@ -193,6 +193,9 @@ func TestFindOpenPRBySourceBranchCanonicalizesForeignHTMLLink(t *testing.T) {
 	}
 	if pr.URL != "https://bitbucket.org/test/repo/pull-requests/42" {
 		t.Fatalf("pr.URL = %q, want configured canonical URL", pr.URL)
+	}
+	if !pr.HasOtherOpen {
+		t.Fatal("missing second open PR")
 	}
 }
 

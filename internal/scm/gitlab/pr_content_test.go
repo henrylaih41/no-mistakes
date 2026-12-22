@@ -40,3 +40,14 @@ func TestPRRawContentRejectsUnprovenResponses(t *testing.T) {
 		t.Fatal("accepted failed transport")
 	}
 }
+
+func TestPRRawContentPreservesClosedStateWithoutBody(t *testing.T) {
+	t.Parallel()
+	h := New(gitlabTestCmdFactory(map[string]gitlabTestResponse{
+		"glab mr view 7 --output json": {stdout: `{"iid":7,"state":"closed","title":"Human"}`},
+	}), nil, "", "")
+	pr := &scm.PR{Number: "7"}
+	if _, err := h.GetPRContent(context.Background(), pr); err == nil || pr.State != scm.PRStateClosed {
+		t.Fatalf("incomplete content state = %q, err = %v", pr.State, err)
+	}
+}

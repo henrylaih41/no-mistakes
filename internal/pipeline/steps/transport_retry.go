@@ -61,6 +61,10 @@ var (
 	gitRPCTransient4xx = regexp.MustCompile(`rpc failed; http (?:40[0256789]|4[1-9]\d)(?: curl \d+ the requested url returned error: \d+)?`)
 )
 
+func isPublicationRefusal(err error) bool {
+	return errors.Is(err, scm.ErrPRTargetMismatch) || errors.Is(err, scm.ErrPRNotOpen)
+}
+
 func isTransportError(err error) bool {
 	if err == nil {
 		return false
@@ -107,7 +111,7 @@ func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx co
 	}
 	run()
 	for i := 0; ; i++ {
-		if err == nil || errors.Is(err, scm.ErrPRTargetMismatch) || sctx.Ctx.Err() != nil {
+		if err == nil || isPublicationRefusal(err) || sctx.Ctx.Err() != nil {
 			return err
 		}
 		if !timedOut && !isTransportError(err) {
@@ -128,7 +132,7 @@ func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx co
 			checkCtx, cancel := context.WithTimeout(sctx.Ctx, transportAttemptTimeout)
 			ok, lookupErr := landed(checkCtx)
 			cancel()
-			if errors.Is(lookupErr, scm.ErrPRTargetMismatch) {
+			if isPublicationRefusal(lookupErr) {
 				return lookupErr
 			}
 			if lookupErr != nil {

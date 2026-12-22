@@ -208,7 +208,7 @@ func (p mrPayload) toPR() *scm.PR {
 	if url == "" {
 		url = strings.TrimSpace(p.URL)
 	}
-	pr := &scm.PR{URL: url, BaseBranch: strings.TrimSpace(p.TargetBranch)}
+	pr := &scm.PR{URL: url, BaseBranch: strings.TrimSpace(p.TargetBranch), State: normalizePRState(p.State)}
 	if p.IID > 0 {
 		pr.Number = fmt.Sprintf("%d", p.IID)
 	}
@@ -241,27 +241,22 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 	if mrs == nil {
 		return nil, errors.New("parse glab mr list JSON: expected array")
 	}
-	if len(mrs) == 0 {
-		return nil, nil
-	}
+	var first *scm.PR
 	for i, candidate := range mrs {
-		url := strings.TrimSpace(candidate.WebURL)
-		if url == "" {
-			url = strings.TrimSpace(candidate.URL)
-		}
-		if url == "" {
+		pr := candidate.toPR()
+		if pr.URL == "" {
 			return nil, fmt.Errorf("parse glab mr list JSON: entry %d missing merge request URL", i)
 		}
-		number, err := parseMergeRequestURL(url, h.host, h.projectPath)
+		number, err := parseMergeRequestURL(pr.URL, h.host, h.projectPath)
 		if err != nil {
 			return nil, fmt.Errorf("parse glab mr list JSON: entry %d invalid merge request URL: %w", i, err)
 		}
 		if candidate.IID != 0 && candidate.IID != number {
 			return nil, fmt.Errorf("parse glab mr list JSON: entry %d IID %d does not match URL number %d", i, candidate.IID, number)
 		}
+		first = scm.SelectOpenPR(first, pr)
 	}
-	pr := mrs[0].toPR()
-	return pr, nil
+	return first, nil
 }
 
 func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PRContent) (*scm.PR, error) {
@@ -322,12 +317,13 @@ func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) 
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(mr.Title) == "" {
-			return nil, errors.New("glab mr view: missing merge request title")
-		}
 		pr.ObserveBaseBranch(mr.TargetBranch)
+		pr.State = normalizePRState(mr.State)
 		if err := pr.CheckTarget(); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(mr.Title) == "" {
+			return nil, errors.New("glab mr view: missing merge request title")
 		}
 		title := h.EffectivePRTitle(mr.Title, content.Title)
 		if err := validateMRTitle(title); err != nil {

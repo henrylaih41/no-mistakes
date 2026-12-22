@@ -311,7 +311,7 @@ func requireOverrideTarget(sctx *pipeline.StepContext, pr *scm.PR) error {
 
 func readPublicationContent(ctx context.Context, reader scm.PRContentReader, pr *scm.PR) (scm.PRContent, error) {
 	content, err := reader.GetPRContent(ctx, pr)
-	if err != nil {
+	if err != nil && !pr.State.Terminal() {
 		return scm.PRContent{}, err
 	}
 	return content, pr.CheckTarget()
@@ -324,6 +324,7 @@ func updatePublication(ctx context.Context, host scm.Host, pr *scm.PR, content s
 	}
 	if updated != nil {
 		pr.ObserveBaseBranch(updated.BaseBranch)
+		pr.State = updated.State
 	}
 	return updated, pr.CheckTarget()
 }
@@ -347,10 +348,13 @@ func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host
 	switch state {
 	case scm.PRStateClosed, scm.PRStateMerged:
 		if ownedPR == discovered {
+			if discovered.HasOtherOpen {
+				return nil, fmt.Errorf("%w: persisted pull request %s is stale (%s) and another open pull request uses this branch", scm.ErrPRNotOpen, owned, strings.ToLower(string(state)))
+			}
 			discovered = nil
 		}
 		if direct && discovered == nil {
-			return nil, nil
+			return nil, sctx.DB.ClearRunPR(sctx.Run)
 		}
 		if runPRBaseBranch(sctx) != "" {
 			return nil, fmt.Errorf("persisted pull request %s is stale (%s), refusing to update another pull request", owned, strings.ToLower(string(state)))

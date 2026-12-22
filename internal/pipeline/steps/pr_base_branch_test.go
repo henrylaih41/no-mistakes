@@ -234,9 +234,19 @@ func TestBindExistingPR_DiscardsClosedListing(t *testing.T) {
 	if got, err := bindExistingPR(context.Background(), sctx, host, pr, "main"); err != nil || got != nil {
 		t.Fatalf("closed listing selected for update: %+v, %v", got, err)
 	}
+	pr.HasOtherOpen = true
+	if got, err := bindExistingPR(context.Background(), sctx, host, pr, "main"); err == nil || got != nil {
+		t.Fatalf("discarded evidence of another open PR: %+v, %v", got, err)
+	}
+	pr.HasOtherOpen = false
 	sctx.Run.PRBaseBranch = strptr("main")
 	if got, err := bindExistingPR(context.Background(), sctx, host, pr, "main"); err == nil || got != nil {
 		t.Fatalf("expected stale identity refusal for an ordinary override: %+v, %v", got, err)
+	}
+	pr.HasOtherOpen = true
+	host.state = scm.PRStateOpen
+	if got, err := bindExistingPR(context.Background(), sctx, host, pr, "main"); err != nil || got != pr {
+		t.Fatalf("open saved PR lost precedence: %+v, %v", got, err)
 	}
 }
 

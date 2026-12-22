@@ -242,7 +242,7 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		args = append(args, "--base", base)
 	}
 	args = append(args, h.repoArgs()...)
-	jsonFields := "number,url,baseRefName"
+	jsonFields := "number,url,baseRefName,isCrossRepository"
 	if h.forkOwner != "" {
 		jsonFields = "number,url,baseRefName,headRefName,headRepositoryOwner"
 	}
@@ -257,6 +257,7 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		URL                 string `json:"url"`
 		BaseRefName         string `json:"baseRefName"`
 		HeadRefName         string `json:"headRefName"`
+		IsCrossRepository   bool   `json:"isCrossRepository"`
 		HeadRepositoryOwner *struct {
 			Login string `json:"login"`
 		} `json:"headRepositoryOwner"`
@@ -267,10 +268,7 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 	if prs == nil {
 		return nil, errors.New("parse gh pr list JSON: expected array")
 	}
-	if len(prs) == 0 {
-		return nil, nil
-	}
-	prNumbers := make([]string, len(prs))
+	var first *scm.PR
 	for i, candidate := range prs {
 		if candidate.Number <= 0 {
 			return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing positive PR number", i)
@@ -286,7 +284,6 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		if candidate.Number != number {
 			return nil, fmt.Errorf("parse gh pr list JSON: entry %d PR number %d does not match URL number %d", i, candidate.Number, number)
 		}
-		prNumbers[i] = strconv.Itoa(candidate.Number)
 		if h.forkOwner != "" {
 			if strings.TrimSpace(candidate.HeadRefName) == "" {
 				return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing headRefName", i)
@@ -294,35 +291,19 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 			if candidate.HeadRepositoryOwner == nil || strings.TrimSpace(candidate.HeadRepositoryOwner.Login) == "" {
 				return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing headRepositoryOwner login", i)
 			}
-		}
-	}
-	for i, candidate := range prs {
-		if !h.matchesHead(candidate.HeadRefName, candidate.HeadRepositoryOwner, branch) {
+			if candidate.HeadRefName != branch || !strings.EqualFold(strings.TrimSpace(candidate.HeadRepositoryOwner.Login), h.forkOwner) {
+				continue
+			}
+		} else if candidate.IsCrossRepository {
 			continue
 		}
-		pr := &scm.PR{
-			Number:     prNumbers[i],
-			URL:        strings.TrimSpace(candidate.URL),
+		first = scm.SelectOpenPR(first, &scm.PR{
+			Number:     strconv.Itoa(number),
+			URL:        url,
 			BaseBranch: strings.TrimSpace(candidate.BaseRefName),
-		}
-		return pr, nil
+		})
 	}
-	return nil, nil
-}
-
-func (h *Host) matchesHead(headRefName string, owner *struct {
-	Login string `json:"login"`
-}, branch string) bool {
-	if h.forkOwner == "" {
-		return true
-	}
-	if strings.TrimSpace(headRefName) != "" && headRefName != branch {
-		return false
-	}
-	if owner == nil {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(owner.Login), h.forkOwner)
+	return first, nil
 }
 
 func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PRContent) (*scm.PR, error) {
@@ -374,7 +355,7 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 		return scm.PRContent{}, err
 	}
 	args := append([]string{"pr", "view", selector}, h.repoArgs()...)
-	args = append(args, "--json", "title,body,baseRefName")
+	args = append(args, "--json", "title,body,baseRefName,state")
 	out, err := h.cmd(ctx, "gh", args...).Output()
 	if err != nil {
 		return scm.PRContent{}, fmt.Errorf("gh pr view: %w", withStderr(err))
@@ -383,10 +364,12 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 		Title       *string `json:"title"`
 		Body        *string `json:"body"`
 		BaseRefName string  `json:"baseRefName"`
+		State       string  `json:"state"`
 	}
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		return scm.PRContent{}, fmt.Errorf("parse gh pr view: %w", err)
 	}
+	pr.State = normalizePRState(parsed.State)
 	if parsed.Title == nil || parsed.Body == nil {
 		return scm.PRContent{}, fmt.Errorf("parse gh pr view: missing or null title/body")
 	}
