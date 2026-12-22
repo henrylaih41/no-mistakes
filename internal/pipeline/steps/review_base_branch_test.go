@@ -113,7 +113,7 @@ func TestReviewStep_PRBaseFetchPreservesPushLease(t *testing.T) {
 	if refs := gitCmd(t, f.dir, "for-each-ref", "refs/no-mistakes/fetch"); refs != "" {
 		t.Fatalf("review left comparison refs: %s", refs)
 	}
-	recordReviewApproval(t, sctx, f.headSHA)
+	recordReviewOutcome(t, sctx, out)
 	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "refusing to force-push") {
 		t.Fatalf("expected refusal to discard the new integration commit, got %v", err)
 	}

@@ -453,17 +453,51 @@ func fakeGlab(t *testing.T, mrViewJSON string) (env []string, logFile string) {
 	return env, logFile
 }
 
-// newTestContextWithDBRecords is like newTestContext but also inserts
-// repo and run records into the database so GetRun works after updates.
 func recordReviewApproval(t *testing.T, sctx *pipeline.StepContext, headSHA string) {
 	t.Helper()
-	if err := sctx.DB.UpdateRunReviewApprovedHeadSHA(sctx.Run.ID, headSHA); err != nil {
-		t.Fatal(err)
-	}
-	approved := headSHA
-	sctx.Run.ReviewApprovedHeadSHA = &approved
+	recordReviewOutcome(t, sctx, &pipeline.StepOutcome{
+		ReviewApprovedHeadSHA: headSHA,
+		ReviewBase:            db.ReviewBase{Branch: effectivePRBaseBranch(sctx), SHA: sctx.Run.BaseSHA},
+	})
 }
 
+func recordReviewOutcome(t *testing.T, sctx *pipeline.StepContext, review *pipeline.StepOutcome) {
+	t.Helper()
+	steps, err := sctx.DB.GetStepsByRun(sctx.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sr *db.StepResult
+	for _, step := range steps {
+		if step.StepName == types.StepReview {
+			sr = step
+			break
+		}
+	}
+	if sr == nil {
+		sr, err = sctx.DB.InsertStepResult(sctx.Run.ID, types.StepReview)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats, err := sctx.DB.StepRoundStats(sr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sctx.DB.InsertRound(db.StepRound{
+		StepResultID: sr.ID, Round: stats.LatestRound + 1, Trigger: "initial",
+		ReviewedHeadSHA: &review.ReviewApprovedHeadSHA, ReviewBase: review.ReviewBase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sctx.DB.CompleteReviewStep(sr.ID, sctx.Run.ID, review.ReviewApprovedHeadSHA, 0, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	sctx.Run.ReviewApprovedHeadSHA = &review.ReviewApprovedHeadSHA
+}
+
+// newTestContextWithDBRecords is like newTestContext but also inserts
+// repo and run records into the database so GetRun works after updates.
 func newTestContextWithDBRecords(t *testing.T, ag agent.Agent, workDir, baseSHA, headSHA string, cmds config.Commands) *pipeline.StepContext {
 	t.Helper()
 	sctx := newTestContext(t, ag, workDir, baseSHA, headSHA, cmds)

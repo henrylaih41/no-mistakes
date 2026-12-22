@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -22,6 +24,10 @@ func TestCaptureSkipsIncompleteReviewRoundAndKeepsCompletedSibling(t *testing.T)
 	if _, err := sourceDB.InsertReviewStepRoundWithProvenance(steps[0].ID, 2, "auto_fix", nil, nil, run.HeadSHA, stringValue(firstRound.ReviewedHeadSHA), stringValue(firstRound.TrustedConfigSHA), firstRound.GlobalConfigYAML, firstRound.RepoConfigYAML, 0); err != nil {
 		t.Fatal(err)
 	}
+	refusal := pipeline.ProtectedPathOutcome(&pipeline.ProtectedPathError{Path: "protected.txt", Rule: "protected.*"})
+	if _, err := sourceDB.InsertReviewStepRoundWithProvenance(steps[0].ID, 3, "auto_fix", &refusal.Findings, nil, "", run.HeadSHA, stringValue(firstRound.TrustedConfigSHA), firstRound.GlobalConfigYAML, firstRound.RepoConfigYAML, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	store, err := Open(p.EvalDir())
 	if err != nil {
@@ -32,8 +38,15 @@ func TestCaptureSkipsIncompleteReviewRoundAndKeepsCompletedSibling(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cases) != 1 || cases[0].SourceRoundID != firstRound.ID {
+	if len(cases) != 1 || cases[0].SourceRoundID != firstRound.ID || !cases[0].Labels.HasGold() {
 		t.Fatalf("captured = %#v, want only the completed sibling", cases)
+	}
+	var history []sourceRound
+	if err := readJSON(filepath.Join(cases[0].Dir, "original", "rounds.json"), &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 3 || !pipeline.HasProtectedPathRefusal(stringValue(history[2].FindingsJSON)) {
+		t.Fatalf("capture lost the refusal from round history: %+v", history)
 	}
 }
 

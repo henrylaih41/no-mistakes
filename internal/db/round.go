@@ -232,17 +232,16 @@ func (d *DB) InsertRound(r StepRound) (*StepRound, error) {
 	return &r, nil
 }
 
-func (d *DB) ApprovedReviewBaseBranch(runID string) (string, error) {
-	var branch string
-	err := d.sql.QueryRow(`SELECT sr.review_base_branch FROM step_rounds sr
-		JOIN step_results s ON s.id = sr.step_result_id
-		JOIN runs r ON r.id = s.run_id
-		WHERE r.id = ? AND s.step_name = ? AND sr.reviewed_head_sha = r.review_approved_head_sha
-		ORDER BY sr.round DESC LIMIT 1`, runID, types.StepReview).Scan(&branch)
+func (d *DB) ApprovedReviewBaseBranch(runID string) (branch string, approved bool, err error) {
+	err = d.sql.QueryRow(`SELECT COALESCE(sr.review_base_branch, '') FROM runs r
+		LEFT JOIN step_results s ON s.run_id = r.id AND s.step_name = ?
+		LEFT JOIN step_rounds sr ON sr.step_result_id = s.id AND sr.reviewed_head_sha = r.review_approved_head_sha
+		WHERE r.id = ? AND r.review_approved_head_sha <> ''
+		ORDER BY sr.round DESC LIMIT 1`, types.StepReview, runID).Scan(&branch)
 	if err == sql.ErrNoRows {
-		return "", nil
+		return "", false, nil
 	}
-	return branch, err
+	return branch, err == nil, err
 }
 
 // SetStepRoundSelection records which findings were selected for fix AFTER the

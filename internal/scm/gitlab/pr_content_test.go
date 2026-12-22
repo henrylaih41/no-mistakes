@@ -11,15 +11,15 @@ import (
 func TestPRRawContentAndBodyOnlyUpdate(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{"", "# Human\n\n😀 café\nCloses group/repo#7\n"} {
-		raw, _ := json.Marshal(map[string]any{"iid": 7, "title": "Draft: Human title", "description": body})
+		raw, _ := json.Marshal(map[string]any{"iid": 7, "title": "Draft: Human title", "description": body, "target_branch": "integration"})
 		h := New(gitlabTestCmdFactory(map[string]gitlabTestResponse{
 			"glab mr view 7 --output json":                              {stdout: string(raw)},
 			strings.TrimSpace("glab mr update 7 --description " + body): {stdout: "updated"},
 		}), nil, "", "")
-		pr := &scm.PR{Number: "7"}
+		pr := &scm.PR{Number: "7", BaseBranch: "main"}
 		got, err := h.GetPRContent(context.Background(), pr)
-		if err != nil || got.Body != body || got.Title != "Draft: Human title" {
-			t.Fatalf("content=%+v err=%v", got, err)
+		if err != nil || got.Body != body || got.Title != "Draft: Human title" || pr.BaseBranch != "integration" {
+			t.Fatalf("content=%+v base=%q err=%v", got, pr.BaseBranch, err)
 		}
 		if _, err := h.UpdatePR(context.Background(), pr, scm.PRContent{Body: body}); err != nil {
 			t.Fatal(err)

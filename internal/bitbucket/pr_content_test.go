@@ -36,7 +36,12 @@ func TestPRRawContentLifecyclePreservesTitleDraftAndMarkdown(t *testing.T) {
 			_ = json.Unmarshal(data["description"], &body)
 		}
 		// Official Cloud raw-read shape, intentionally unlike the write payload.
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": 7, "title": title, "draft": draft, "summary": map[string]any{"raw": body, "html": "not the raw author text"}, "links": map[string]any{"html": map[string]string{"href": "https://bitbucket.org/owner/repo/pull-requests/7"}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 7, "title": title, "draft": draft, "state": "OPEN",
+			"destination": map[string]any{"branch": map[string]string{"name": "integration"}},
+			"summary":     map[string]any{"raw": body, "html": "not the raw author text"},
+			"links":       map[string]any{"html": map[string]string{"href": "https://bitbucket.org/owner/repo/pull-requests/7"}},
+		})
 	}))
 	defer server.Close()
 	h := NewHost(&Client{baseURL: server.URL, httpClient: server.Client()}, RepoRef{Workspace: "owner", RepoSlug: "repo"}, true)
@@ -44,13 +49,18 @@ func TestPRRawContentLifecyclePreservesTitleDraftAndMarkdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pr.BaseBranch = "main"
+	if state, err := h.GetPRState(context.Background(), pr); err != nil || state != scm.PRStateOpen || pr.BaseBranch != "integration" {
+		t.Fatalf("state=%q base=%q err=%v", state, pr.BaseBranch, err)
+	}
 	for _, want := range []string{"", "# Human\n\n😀 café\nCloses owner/repo#9\n"} {
 		if _, err := h.UpdatePR(context.Background(), pr, scm.PRContent{Body: want}); err != nil {
 			t.Fatal(err)
 		}
+		pr.BaseBranch = "main"
 		got, err := h.GetPRContent(context.Background(), pr)
-		if err != nil || got.Body != want || got.Title != title || !draft {
-			t.Fatalf("content=%+v draft=%v err=%v", got, draft, err)
+		if err != nil || got.Body != want || got.Title != title || !draft || pr.BaseBranch != "integration" {
+			t.Fatalf("content=%+v draft=%v base=%q err=%v", got, draft, pr.BaseBranch, err)
 		}
 	}
 }

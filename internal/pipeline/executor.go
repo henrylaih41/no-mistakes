@@ -1142,6 +1142,24 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 	var reviewApprovedHeadSHA string
 	var restartFrom types.StepName
 
+	failStep := func(err error) error {
+		durationMS := executionMS + time.Since(phaseStart).Milliseconds()
+		// Persist the failure reason to the step's own log file. The error
+		// often carries the only detail of why the step failed (e.g. git
+		// stderr from a rejected push); without this the step log shows the
+		// work starting but never why it stopped. Redact defensively so a
+		// credentialled upstream URL that slipped into a wrapped error can
+		// never land in the log file.
+		redactedErr := safeurl.RedactText(err.Error())
+		fmt.Fprintf(logFile, "\nerror: %s\n", redactedErr)
+		touchLogActivity("error: "+redactedErr, true)
+		if dbErr := e.db.FailStep(sr.ID, redactedErr, durationMS); dbErr != nil {
+			slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
+		}
+		e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), "", redactedErr, &durationMS)
+		return fmt.Errorf("step %s failed: %s", stepName, redactedErr)
+	}
+
 	// Execute with possible fix loop
 rounds:
 	for {
@@ -1151,25 +1169,11 @@ rounds:
 		if refusal := ProtectedPathOutcome(err); refusal != nil {
 			outcome, err = refusal, nil
 		}
+		if err != nil {
+			return false, "", failStep(err)
+		}
 		roundNum++
 		roundDuration := time.Since(phaseStart).Milliseconds()
-		if err != nil {
-			durationMS := executionMS + roundDuration
-			// Persist the failure reason to the step's own log file. The error
-			// often carries the only detail of why the step failed (e.g. git
-			// stderr from a rejected push); without this the step log shows the
-			// work starting but never why it stopped. Redact defensively so a
-			// credentialled upstream URL that slipped into a wrapped error can
-			// never land in the log file.
-			redactedErr := safeurl.RedactText(err.Error())
-			fmt.Fprintf(logFile, "\nerror: %s\n", redactedErr)
-			touchLogActivity("error: "+redactedErr, true)
-			if dbErr := e.db.FailStep(sr.ID, redactedErr, durationMS); dbErr != nil {
-				slog.Warn("failed to mark step as failed in db", "step", stepName, "error", dbErr)
-			}
-			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFailed), "", redactedErr, &durationMS)
-			return false, "", fmt.Errorf("step %s failed: %s", stepName, redactedErr)
-		}
 		restartFrom = outcome.RestartFrom
 
 		if stepName == types.StepReview {
@@ -1273,7 +1277,7 @@ rounds:
 		inserted, dbErr := e.db.InsertRound(round)
 		if dbErr != nil {
 			if round.ReviewBase.Branch != "" {
-				return false, "", fmt.Errorf("record review base: %w", dbErr)
+				return false, "", failStep(fmt.Errorf("record review base: %w", dbErr))
 			}
 			slog.Warn("failed to insert step round", "step", stepName, "round", roundNum, "error", dbErr)
 		}

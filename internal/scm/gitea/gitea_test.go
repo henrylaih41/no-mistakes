@@ -424,7 +424,7 @@ func TestGetPRStateReportsOpen(t *testing.T) {
 		},
 	}), nil, "gitea.example.com", "work", "owner/repo")
 
-	pr := &scm.PR{Number: "7"}
+	pr := &scm.PR{Number: "7", BaseBranch: "main"}
 	state, err := host.GetPRState(context.Background(), pr)
 	if err != nil {
 		t.Fatalf("GetPRState() error = %v", err)

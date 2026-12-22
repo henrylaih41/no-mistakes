@@ -30,7 +30,7 @@ func TestExecutor_RecordsCompletedReviewApprovedHead(t *testing.T) {
 	if got.ReviewApprovedHeadSHA == nil || *got.ReviewApprovedHeadSHA != reviewedHead {
 		t.Fatalf("review-approved head = %#v, want %s", got.ReviewApprovedHeadSHA, reviewedHead)
 	}
-	if branch, err := database.ApprovedReviewBaseBranch(run.ID); err != nil || branch != "integration" {
+	if branch, approved, err := database.ApprovedReviewBaseBranch(run.ID); err != nil || !approved || branch != "integration" {
 		t.Fatalf("approved review branch without eval capture = %q, %v", branch, err)
 	}
 }

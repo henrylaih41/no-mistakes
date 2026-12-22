@@ -2,12 +2,14 @@ package steps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/scm"
 )
 
 // Transport retry: the Push and PR steps run last, after review and test, so
@@ -105,7 +107,7 @@ func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx co
 	}
 	run()
 	for i := 0; ; i++ {
-		if err == nil || sctx.Ctx.Err() != nil {
+		if err == nil || errors.Is(err, scm.ErrPRTargetMismatch) || sctx.Ctx.Err() != nil {
 			return err
 		}
 		if !timedOut && !isTransportError(err) {
@@ -126,6 +128,9 @@ func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx co
 			checkCtx, cancel := context.WithTimeout(sctx.Ctx, transportAttemptTimeout)
 			ok, lookupErr := landed(checkCtx)
 			cancel()
+			if errors.Is(lookupErr, scm.ErrPRTargetMismatch) {
+				return lookupErr
+			}
 			if lookupErr != nil {
 				sctx.Log(fmt.Sprintf("%s: could not confirm whether the earlier attempt landed: %s", what, oneLine(lookupErr.Error())))
 				continue

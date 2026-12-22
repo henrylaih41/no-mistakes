@@ -79,7 +79,7 @@ func TestCIStep_ProtectedPathRetryUsesPersistedRepair(t *testing.T) {
 			if got, err := os.ReadFile(filepath.Join(f.dir, "package.lock")); err != nil || string(got) != "refused lock\n" {
 				t.Fatalf("refusal changed working file: %q, %v", got, err)
 			}
-			for _, name := range []types.StepName{types.StepReview, types.StepTest, types.StepPush} {
+			for _, name := range []types.StepName{types.StepTest, types.StepPush} {
 				sr, err := f.sctx.DB.InsertStepResult(f.sctx.Run.ID, name)
 				if err != nil {
 					t.Fatal(err)

@@ -28,6 +28,7 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if fmt.Sprint(mr.IID) != id || strings.TrimSpace(mr.Title) == "" || mr.Description == nil {
 		return scm.PRContent{}, fmt.Errorf("glab mr view: incomplete or mismatched raw content")
 	}
+	pr.ObserveBaseBranch(mr.TargetBranch)
 	return scm.PRContent{Title: mr.Title, Body: *mr.Description}, nil
 }
 

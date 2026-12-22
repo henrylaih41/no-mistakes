@@ -793,18 +793,15 @@ func (s *CIStep) publishRepair(sctx *pipeline.StepContext, headSHA string) (ciRe
 // other failure (PR discovery errors, or a discoverable PR whose write does
 // not settle) is wrapped in errAttestationWriteFailed and returned.
 func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*db.StepResult) error {
+	baseBranch, err := publicationBaseBranch(sctx)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
+	}
 	provider := resolvedProvider(sctx)
 	if !supportsPRTemplates(provider) {
 		return nil
 	}
 	branch := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/")
-	baseBranch, err := publicationBaseBranch(sctx)
-	if err != nil {
-		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
-	}
-	if branch == baseBranch && runPRURL(sctx) == "" {
-		return nil
-	}
 	host, reason := buildHost(sctx, provider)
 	if host == nil {
 		if sctx.Log != nil && strings.TrimSpace(reason) != "" {
@@ -870,7 +867,7 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 	const attempts = 3
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		content, err := reader.GetPRContent(ctx, pr)
+		content, err := readPublicationContent(ctx, reader, pr)
 		if err == nil {
 			updated, rebound, rebindErr := rebindOwnedPRAttestation(content.Body, newHeadSHA, steps, policy)
 			if rebindErr != nil {
@@ -891,7 +888,7 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 			// marker-only edit. Confirm that the body is still the version we
 			// prepared before writing it. If someone edited it meanwhile, retry
 			// from their version instead of overwriting their changes.
-			latest, readErr := reader.GetPRContent(ctx, pr)
+			latest, readErr := readPublicationContent(ctx, reader, pr)
 			switch {
 			case readErr != nil:
 				err = readErr
@@ -900,7 +897,7 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 			default:
 				// Do not send title: a body-only write leaves a concurrent title
 				// edit untouched.
-				_, err = host.UpdatePR(ctx, pr, scm.PRContent{Body: updated})
+				_, err = updatePublication(ctx, host, pr, scm.PRContent{Body: updated})
 			}
 		}
 		if err == nil {
@@ -908,6 +905,9 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 				logfn(fmt.Sprintf("rebound pipeline attestation to %s", shortObjectID(newHeadSHA)))
 			}
 			return nil
+		}
+		if errors.Is(err, scm.ErrPRTargetMismatch) {
+			return err
 		}
 		lastErr = err
 		if ctx.Err() != nil {

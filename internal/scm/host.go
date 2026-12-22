@@ -97,7 +97,38 @@ type PR struct {
 	// BaseBranch is the forge's actual target branch for this PR. It is
 	// authoritative once a PR exists and protects resumed CI repair from a
 	// later configuration change.
-	BaseBranch string
+	BaseBranch         string
+	ReviewedBaseBranch string
+}
+
+func (pr *PR) ObserveBaseBranch(base string) {
+	if base = strings.TrimSpace(base); base != "" {
+		pr.BaseBranch = base
+	}
+}
+
+var ErrPRTargetMismatch = errors.New("pull request target mismatch")
+
+func (pr *PR) CheckTarget() error {
+	actual := strings.TrimSpace(pr.BaseBranch)
+	reviewed := strings.TrimSpace(pr.ReviewedBaseBranch)
+	if actual != "" && reviewed != "" && actual != reviewed {
+		return fmt.Errorf("%w: pull request %s targets %q but Review checked %q. From the source branch, run no-mistakes rerun --base-branch '%s'", ErrPRTargetMismatch, pr.Description(), actual, reviewed, strings.ReplaceAll(actual, "'", "'\"'\"'"))
+	}
+	return nil
+}
+
+func (pr *PR) Description() string {
+	if pr == nil {
+		return ""
+	}
+	if pr.URL != "" {
+		return pr.URL
+	}
+	if pr.Number != "" {
+		return "#" + pr.Number
+	}
+	return ""
 }
 
 // PRContent is the title + body for creating or updating a PR.

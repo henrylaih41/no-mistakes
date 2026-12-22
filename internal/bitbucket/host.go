@@ -82,9 +82,7 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if got == nil {
 		return "", nil
 	}
-	if pr.BaseBranch == "" {
-		pr.BaseBranch = got.BaseBranch
-	}
+	pr.ObserveBaseBranch(got.BaseBranch)
 	return normalizePRState(got.State), nil
 }
 

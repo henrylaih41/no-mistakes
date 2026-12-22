@@ -24,6 +24,9 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 			Number int     `json:"number"`
 			Title  string  `json:"title"`
 			Body   *string `json:"body"`
+			Base   struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
 		} `json:"data"`
 	}
 	endpoint := "repos/" + h.repository + "/pulls/" + number
@@ -36,6 +39,7 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if err := h.validateOutputPRNumber(number, response.Data.Number); err != nil {
 		return scm.PRContent{}, err
 	}
+	pr.ObserveBaseBranch(response.Data.Base.Ref)
 	return scm.PRContent{Title: response.Data.Title, Body: *response.Data.Body}, nil
 }
 

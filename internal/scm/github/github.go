@@ -374,14 +374,15 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 		return scm.PRContent{}, err
 	}
 	args := append([]string{"pr", "view", selector}, h.repoArgs()...)
-	args = append(args, "--json", "title,body")
+	args = append(args, "--json", "title,body,baseRefName")
 	out, err := h.cmd(ctx, "gh", args...).Output()
 	if err != nil {
 		return scm.PRContent{}, fmt.Errorf("gh pr view: %w", withStderr(err))
 	}
 	var parsed struct {
-		Title *string `json:"title"`
-		Body  *string `json:"body"`
+		Title       *string `json:"title"`
+		Body        *string `json:"body"`
+		BaseRefName string  `json:"baseRefName"`
 	}
 	if err := json.Unmarshal(out, &parsed); err != nil {
 		return scm.PRContent{}, fmt.Errorf("parse gh pr view: %w", err)
@@ -389,6 +390,7 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if parsed.Title == nil || parsed.Body == nil {
 		return scm.PRContent{}, fmt.Errorf("parse gh pr view: missing or null title/body")
 	}
+	pr.ObserveBaseBranch(parsed.BaseRefName)
 	return scm.PRContent{Title: *parsed.Title, Body: *parsed.Body}, nil
 }
 

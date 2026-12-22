@@ -292,7 +292,7 @@ func TestGetPRStateReadsTargetBranch(t *testing.T) {
 			stdout: `{"iid":7,"web_url":"https://gitlab.example.com/group/project/-/merge_requests/7","state":"opened","target_branch":"integration"}`,
 		},
 	}), nil, "", "")
-	pr := &scm.PR{Number: "7"}
+	pr := &scm.PR{Number: "7", BaseBranch: "main"}
 	if state, err := host.GetPRState(context.Background(), pr); err != nil || state != scm.PRStateOpen || pr.BaseBranch != "integration" {
 		t.Fatalf("state = %q, base = %q, err = %v", state, pr.BaseBranch, err)
 	}
@@ -904,6 +904,18 @@ func TestGitlabHelperProcess(t *testing.T) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+func TestUpdatePRStopsWhenTitleReadConfirmsNewTarget(t *testing.T) {
+	t.Parallel()
+	host := New(gitlabTestCmdFactory(map[string]gitlabTestResponse{
+		"glab mr view 9 --output json": {stdout: `{"iid":9,"title":"Draft: fix","target_branch":"main"}`},
+	}), nil, "", "")
+	pr := &scm.PR{Number: "9", BaseBranch: "integration", ReviewedBaseBranch: "integration"}
+	_, err := host.UpdatePR(context.Background(), pr, scm.PRContent{Title: "fix", Body: "body"})
+	if err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "rerun --base-branch 'main'") {
+		t.Fatalf("expected target mismatch before editing, got %v", err)
+	}
 }
 
 func TestUpdatePRPreservesDraftTitle(t *testing.T) {

@@ -786,20 +786,21 @@ func TestGetPRContentReadsTitleAndBody(t *testing.T) {
 	t.Parallel()
 
 	body := "## Pipeline\n\n" + "Updates from no-mistakes\n"
-	encoded, err := json.Marshal(map[string]string{"title": "fix: restamp", "body": body})
+	encoded, err := json.Marshal(map[string]string{"title": "fix: restamp", "body": body, "baseRefName": "integration"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr view 42 --repo test/repo --json title,body": {stdout: string(encoded) + "\n"},
+		"gh pr view 42 --repo test/repo --json title,body,baseRefName": {stdout: string(encoded) + "\n"},
 	}), nil, "", "test/repo")
 
-	got, err := host.GetPRContent(context.Background(), &scm.PR{Number: "42"})
+	pr := &scm.PR{Number: "42", BaseBranch: "main"}
+	got, err := host.GetPRContent(context.Background(), pr)
 	if err != nil {
 		t.Fatalf("GetPRContent() error = %v", err)
 	}
-	if got.Title != "fix: restamp" || got.Body != body {
-		t.Fatalf("GetPRContent() = %+v, want title and body from gh", got)
+	if got.Title != "fix: restamp" || got.Body != body || pr.BaseBranch != "integration" {
+		t.Fatalf("GetPRContent() = %+v, base = %q", got, pr.BaseBranch)
 	}
 }
 
@@ -1938,7 +1939,7 @@ func TestGetPRContentRequiresExplicitStrings(t *testing.T) {
 	for _, payload := range []string{`{}`, `null`, `{"title":"Author"}`, `{"body":"Author text"}`, `{"title":"Author","body":null}`, `{"title":null,"body":"Author text"}`, `{"title":"Author","body":42}`, `{"title":false,"body":"text"}`, `[]`, `{"title":`} {
 		t.Run(payload, func(t *testing.T) {
 			host := New(githubTestCmdFactory(map[string]githubTestResponse{
-				"gh pr view 42 --repo test/repo --json title,body": {stdout: payload},
+				"gh pr view 42 --repo test/repo --json title,body,baseRefName": {stdout: payload},
 			}), nil, "", "test/repo")
 			got, err := host.GetPRContent(context.Background(), &scm.PR{Number: "42"})
 			if err == nil || got != (scm.PRContent{}) {
@@ -1947,10 +1948,11 @@ func TestGetPRContentRequiresExplicitStrings(t *testing.T) {
 		})
 	}
 	host := New(githubTestCmdFactory(map[string]githubTestResponse{
-		"gh pr view 42 --repo test/repo --json title,body": {stdout: `{"title":"Author title","body":""}`},
+		"gh pr view 42 --repo test/repo --json title,body,baseRefName": {stdout: `{"title":"Author title","body":""}`},
 	}), nil, "", "test/repo")
-	got, err := host.GetPRContent(context.Background(), &scm.PR{Number: "42"})
-	if err != nil || got.Title != "Author title" || got.Body != "" {
-		t.Fatalf("explicit empty body rejected: %+v, %v", got, err)
+	pr := &scm.PR{Number: "42", BaseBranch: "integration", ReviewedBaseBranch: "main"}
+	got, err := host.GetPRContent(context.Background(), pr)
+	if err != nil || got.Title != "Author title" || got.Body != "" || pr.CheckTarget() == nil {
+		t.Fatalf("content = %+v, base = %q, err = %v", got, pr.BaseBranch, err)
 	}
 }

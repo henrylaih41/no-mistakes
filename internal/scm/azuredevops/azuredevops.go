@@ -323,15 +323,20 @@ func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) 
 	if id == "" {
 		return nil, errors.New("az repos pr update: missing PR id")
 	}
-	if _, err := h.runWithDescription(ctx, content.Body, func(descArg string) []string {
+	out, err := h.runWithDescription(ctx, content.Body, func(descArg string) []string {
 		args := []string{"repos", "pr", "update", "--id", id, "--description", descArg}
 		if content.Title != "" {
 			args = append(args, "--title", content.Title)
 		}
 		args = append(args, h.orgArgs()...)
 		return append(args, "--output", "json")
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("az repos pr update: %w", err)
+	}
+	var updated azPR
+	if json.Unmarshal(out, &updated) == nil && strconv.Itoa(updated.PullRequestID) == id {
+		pr.ObserveBaseBranch(h.toPR(&updated).BaseBranch)
 	}
 	return pr, nil
 }
@@ -341,9 +346,7 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err != nil {
 		return "", err
 	}
-	if pr.BaseBranch == "" {
-		pr.BaseBranch = h.toPR(got).BaseBranch
-	}
+	pr.ObserveBaseBranch(h.toPR(got).BaseBranch)
 	return normalizePRState(got.Status), nil
 }
 

@@ -538,8 +538,8 @@ func TestPRStep_RetriesAnExistingPRContentReadThatGotA504(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(ghLog, "--json title,body"); got != 2 {
-		t.Errorf("content reads = %d, want 2 (one 504, one success)", got)
+	if got := strings.Count(ghLog, "--json title,body"); got != 3 {
+		t.Errorf("content reads = %d, want 3 (one 504, one success, one pre-edit target check)", got)
 	}
 	if got := countLines(ghLog, "pr edit"); got != 1 {
 		t.Errorf("updates = %d, want 1", got)

@@ -659,7 +659,11 @@ func fakeGHHandlePRContentCommands(args []string, joined string) {
 			}
 			body = string(data)
 		}
-		payload, err := json.Marshal(map[string]string{"title": title, "body": body})
+		base := os.Getenv("FAKE_CLI_PR_BASE")
+		if data, err := os.ReadFile(os.Getenv("FAKE_CLI_PR_BASE_FILE")); err == nil {
+			base = string(data)
+		}
+		payload, err := json.Marshal(map[string]string{"title": title, "body": body, "baseRefName": base})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

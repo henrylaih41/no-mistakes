@@ -249,9 +249,7 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err != nil {
 		return "", err
 	}
-	if pr.BaseBranch == "" {
-		pr.BaseBranch = strings.TrimSpace(view.Base)
-	}
+	pr.ObserveBaseBranch(view.Base)
 	// Gitea reports state="closed" AND hasMerged=true for a merged PR; check
 	// hasMerged first so a merged PR is never read as plain CLOSED.
 	if view.HasMerged {

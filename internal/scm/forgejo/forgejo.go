@@ -247,9 +247,7 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err := h.validateOutputPRNumber(number, response.PullRequest.Number); err != nil {
 		return "", err
 	}
-	if pr.BaseBranch == "" {
-		pr.BaseBranch = response.PullRequest.Base
-	}
+	pr.ObserveBaseBranch(response.PullRequest.Base)
 	switch {
 	case response.PullRequest.Merged:
 		return scm.PRStateMerged, nil

@@ -129,7 +129,14 @@ func TestGetBranchDecisionRounds_ScopesToOtherRunsOnTheSameBranch(t *testing.T) 
 		return run
 	}
 
-	wanted := decline(repoA.ID, "feature", types.StepReview)
+	wanted, step, _ := seedRound(t, d, repoA.ID, "feature", types.StepReview)
+	if _, err := d.InsertRound(StepRound{
+		StepResultID: step.ID, Round: 2, Trigger: "auto_fix", FindingsJSON: strPtr(declinedFindings),
+		SelectedFindingIDs: strPtr(DeclinedSelectionJSON), SelectionSource: strPtr(RoundSelectionSourceUserDeclined),
+		ReviewBase: ReviewBase{Branch: "integration", SHA: "base"},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	current := decline(repoA.ID, "feature", types.StepReview)
 	decline(repoA.ID, "other-branch", types.StepReview)
 	decline(repoB.ID, "feature", types.StepReview)
@@ -154,6 +161,9 @@ func TestGetBranchDecisionRounds_ScopesToOtherRunsOnTheSameBranch(t *testing.T) 
 	}
 	if got[0].Round == nil || got[0].Round.FindingsJSON == nil {
 		t.Fatal("decision round lost its findings")
+	}
+	if got[0].Round.ReviewBase != (ReviewBase{}) {
+		t.Fatalf("branch decision included review provenance: %+v", got[0].Round.ReviewBase)
 	}
 }
 

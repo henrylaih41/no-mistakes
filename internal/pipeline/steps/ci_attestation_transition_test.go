@@ -11,6 +11,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/forgecontext"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
@@ -81,6 +82,7 @@ func TestPipeline_CIRepairRefreshesPublishedAttestationBeforeReadiness(t *testin
 					return &pipeline.StepOutcome{
 						Findings:              `{"findings":[],"summary":"clean","risk_level":"low","risk_rationale":"attestation transition only"}`,
 						ReviewApprovedHeadSHA: sctx.Run.HeadSHA,
+						ReviewBase:            db.ReviewBase{Branch: "main", SHA: baseSHA},
 					}, nil
 				}},
 				&transitionStep{name: types.StepTest, execute: func(*pipeline.StepContext) (*pipeline.StepOutcome, error) {

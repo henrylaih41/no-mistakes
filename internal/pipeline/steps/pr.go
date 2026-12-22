@@ -134,7 +134,7 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		var live scm.PRContent
 		if reader, ok := host.(scm.PRContentReader); ok {
 			live, err = retryTransportValue(sctx, "read pull request content", func(ctx context.Context) (scm.PRContent, error) {
-				return reader.GetPRContent(ctx, existing)
+				return readPublicationContent(ctx, reader, existing)
 			})
 			if err != nil {
 				return nil, fmt.Errorf("read existing PR before publication: %w", err)
@@ -142,7 +142,7 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		} else if template != "" {
 			return nil, fmt.Errorf("provider cannot read existing PR content for author-safe template updates")
 		}
-		sctx.Log(fmt.Sprintf("pull request already exists: %s, updating...", describePR(existing)))
+		sctx.Log(fmt.Sprintf("pull request already exists: %s, updating...", existing.Description()))
 		updated := existing
 		// Removing pr.template must not switch an already owned body back to
 		// destructive drafting. Its live author narrative still wins.
@@ -178,7 +178,12 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 				return nil, err
 			}
 			updated, err = retryTransportValue(sctx, "update pull request", func(ctx context.Context) (*scm.PR, error) {
-				return host.UpdatePR(ctx, existing, scm.PRContent(content))
+				if reader, ok := host.(scm.PRContentReader); ok && (provider != scm.ProviderGitLab || content.Title == "") {
+					if _, err := readPublicationContent(ctx, reader, existing); err != nil {
+						return nil, err
+					}
+				}
+				return updatePublication(ctx, host, existing, scm.PRContent(content))
 			})
 			if err != nil {
 				// A revalidation cycle may already have pushed a repaired head. Its
@@ -228,7 +233,8 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		}
 		return &pipeline.StepOutcome{}, nil
 	}
-	if err := checkPRTarget(created, baseBranch); err != nil {
+	created.ReviewedBaseBranch = baseBranch
+	if err := created.CheckTarget(); err != nil {
 		return nil, err
 	}
 	sctx.Log(fmt.Sprintf("created pull request: %s", created.URL))
@@ -241,7 +247,7 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			return nil, fmt.Errorf("provider cannot verify the created template body")
 		}
 		actual, err := retryTransportValue(sctx, "read created pull request", func(ctx context.Context) (scm.PRContent, error) {
-			return reader.GetPRContent(ctx, created)
+			return readPublicationContent(ctx, reader, created)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("verify created templated PR: %w", err)
@@ -254,12 +260,15 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 }
 
 func publicationBaseBranch(sctx *pipeline.StepContext) (string, error) {
-	branch, err := sctx.DB.ApprovedReviewBaseBranch(sctx.Run.ID)
+	branch, approved, err := sctx.DB.ApprovedReviewBaseBranch(sctx.Run.ID)
 	if err != nil {
 		return "", fmt.Errorf("read reviewed PR base branch: %w", err)
 	}
-	if branch == "" {
-		branch = effectivePRBaseBranch(sctx)
+	if head := sctx.Run.ReviewApprovedHeadSHA; !approved && (head == nil || strings.TrimSpace(*head) == "") {
+		return effectivePRBaseBranch(sctx), nil
+	}
+	if strings.TrimSpace(branch) == "" {
+		return "", fmt.Errorf("the approved review has no recorded base branch. From the source branch, run no-mistakes rerun for a fresh review before publishing")
 	}
 	return branch, nil
 }
@@ -269,28 +278,40 @@ func bindExistingPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Ho
 	if err != nil || existing == nil {
 		return nil, err
 	}
-	if reader, ok := host.(scm.PRBaseBranchReader); ok && strings.TrimSpace(existing.BaseBranch) == "" {
+	existing.ReviewedBaseBranch = reviewed
+	if reader, ok := host.(scm.PRBaseBranchReader); ok {
 		base, err := reader.GetPRBaseBranch(ctx, existing)
 		if err != nil {
-			return nil, fmt.Errorf("read pull request %s base branch: %w", describePR(existing), err)
+			return nil, fmt.Errorf("read pull request %s base branch: %w", existing.Description(), err)
 		}
-		existing.BaseBranch = strings.TrimSpace(base)
+		existing.ObserveBaseBranch(base)
 	}
 	if runPRBaseBranch(sctx) != "" && strings.TrimSpace(existing.BaseBranch) == "" {
-		return nil, fmt.Errorf("cannot confirm that pull request %s targets the requested branch %q", describePR(existing), reviewed)
+		return nil, fmt.Errorf("cannot confirm that pull request %s targets the requested branch %q", existing.Description(), reviewed)
 	}
-	if err := checkPRTarget(existing, reviewed); err != nil {
+	if err := existing.CheckTarget(); err != nil {
 		return nil, err
 	}
 	return existing, nil
 }
 
-func checkPRTarget(pr *scm.PR, reviewed string) error {
-	actual := strings.TrimSpace(pr.BaseBranch)
-	if actual != "" && actual != reviewed {
-		return fmt.Errorf("pull request %s targets %q but Review checked %q. From the source branch, run no-mistakes rerun --base-branch '%s'", describePR(pr), actual, reviewed, strings.ReplaceAll(actual, "'", "'\"'\"'"))
+func readPublicationContent(ctx context.Context, reader scm.PRContentReader, pr *scm.PR) (scm.PRContent, error) {
+	content, err := reader.GetPRContent(ctx, pr)
+	if err != nil {
+		return scm.PRContent{}, err
 	}
-	return nil
+	return content, pr.CheckTarget()
+}
+
+func updatePublication(ctx context.Context, host scm.Host, pr *scm.PR, content scm.PRContent) (*scm.PR, error) {
+	updated, err := host.UpdatePR(ctx, pr, content)
+	if err != nil {
+		return nil, err
+	}
+	if updated != nil {
+		pr.ObserveBaseBranch(updated.BaseBranch)
+	}
+	return updated, pr.CheckTarget()
 }
 
 func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR) (*scm.PR, error) {
@@ -316,7 +337,7 @@ func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host
 		return discovered, nil
 	}
 	if ownedPR != discovered && sctx.Log != nil {
-		sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, describePR(discovered)))
+		sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, discovered.Description()))
 	}
 	return ownedPR, nil
 }
@@ -350,19 +371,6 @@ func samePRIdentity(ownedURL string, discovered *scm.PR) bool {
 		return false
 	}
 	return discovered.Number != "" && discovered.Number == ownedNum
-}
-
-func describePR(pr *scm.PR) string {
-	if pr == nil {
-		return ""
-	}
-	if pr.URL != "" {
-		return pr.URL
-	}
-	if pr.Number != "" {
-		return "#" + pr.Number
-	}
-	return ""
 }
 
 // buildPRContent drafts the pull request title and body and then applies the

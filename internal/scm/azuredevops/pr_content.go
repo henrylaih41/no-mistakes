@@ -17,6 +17,7 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if fmt.Sprint(got.PullRequestID) != h.prID(pr) || strings.TrimSpace(got.Title) == "" || got.Description == nil {
 		return scm.PRContent{}, fmt.Errorf("az repos pr show: incomplete or mismatched raw content")
 	}
+	pr.ObserveBaseBranch(h.toPR(got).BaseBranch)
 	return scm.PRContent{Title: got.Title, Body: *got.Description}, nil
 }
 

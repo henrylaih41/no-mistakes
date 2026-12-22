@@ -132,6 +132,33 @@ func TestPRStep_RefusesMismatchedOverrideWithoutRetargeting(t *testing.T) {
 	assertNoPRWrite(t, logFile)
 }
 
+func TestPRStep_StopsWhenPRTargetChangesDuringDraft(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"ordinary", "template"} {
+		t.Run(mode, func(t *testing.T) {
+			sctx, ag, _ := templateTestContext(t)
+			if mode == "ordinary" {
+				sctx.Config.PR.Template = ""
+			}
+			baseFile := filepath.Join(t.TempDir(), "target")
+			draft := ag.runFn
+			ag.runFn = func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
+				if err := os.WriteFile(baseFile, []byte("integration"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return draft(ctx, opts)
+			}
+			env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "main")
+			sctx.Env = append(env, "FAKE_CLI_PR_BASE_FILE="+baseFile)
+			_, err := (&PRStep{}).Execute(sctx)
+			if err == nil || !strings.Contains(err.Error(), "rerun --base-branch 'integration'") || len(ag.calls) != 1 {
+				t.Fatalf("expected refusal after drafting, got %v and %d draft calls", err, len(ag.calls))
+			}
+			assertNoPRWrite(t, logFile)
+		})
+	}
+}
+
 func assertNoPRWrite(t *testing.T, logFile string) {
 	t.Helper()
 	logData, err := os.ReadFile(logFile)

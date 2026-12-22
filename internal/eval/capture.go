@@ -105,6 +105,13 @@ type sourceInvocation struct {
 // having no case at all.
 var ErrNoCapturableReview = errors.New("run has no capturable review pass")
 
+func completedReviewHead(round *db.StepRound) string {
+	if strings.TrimSpace(stringValue(round.FindingsJSON)) == "" {
+		return ""
+	}
+	return strings.TrimSpace(stringValue(round.ReviewedHeadSHA))
+}
+
 // Capture exports every persisted review pass from one real run. It reads the
 // production state only; it never starts the daemon, changes a gate, fetches,
 // or sends data anywhere.
@@ -175,7 +182,8 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 	}
 	captured := make([]Case, 0, len(reviewRounds))
 	for _, round := range reviewRounds {
-		if round.FindingsJSON == nil || strings.TrimSpace(*round.FindingsJSON) == "" {
+		reviewedSHA := completedReviewHead(round)
+		if reviewedSHA == "" {
 			// An interrupted or cancelled later round is not a replayable
 			// pass. Skip it so a completed sibling of the same run can still
 			// be captured rather than failing the whole export.
@@ -185,10 +193,6 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 		labels := goldFromRound(round, decision, runPRState(run))
 		if !labels.HasGold() && (reviewStep.Status == types.StepStatusAwaitingApproval || reviewStep.Status == types.StepStatusFixReview) {
 			return nil, fmt.Errorf("%w: review round %q has no recorded gate decision", ErrNoCapturableReview, round.ID)
-		}
-		reviewedSHA := run.HeadSHA
-		if round.ReviewedHeadSHA != nil && strings.TrimSpace(*round.ReviewedHeadSHA) != "" {
-			reviewedSHA = strings.TrimSpace(*round.ReviewedHeadSHA)
 		}
 		if round.StartingHeadSHA == nil || strings.TrimSpace(*round.StartingHeadSHA) == "" || round.TrustedConfigSHA == nil || strings.TrimSpace(*round.TrustedConfigSHA) == "" || len(round.GlobalConfigYAML) == 0 || len(round.RepoConfigYAML) == 0 {
 			// Provenance is a point-in-time snapshot of configuration that no

@@ -45,6 +45,9 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 		Number int     `json:"number"`
 		Title  string  `json:"title"`
 		Body   *string `json:"body"`
+		Base   struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return scm.PRContent{}, fmt.Errorf("parse tea raw pull: %w", err)
@@ -52,6 +55,7 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 	if raw.Number != number || strings.TrimSpace(raw.Title) == "" || raw.Body == nil {
 		return scm.PRContent{}, fmt.Errorf("tea api pull: incomplete or mismatched raw content")
 	}
+	pr.ObserveBaseBranch(raw.Base.Ref)
 	return scm.PRContent{Title: raw.Title, Body: *raw.Body}, nil
 }
 

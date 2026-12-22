@@ -325,6 +325,10 @@ func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) 
 		if strings.TrimSpace(mr.Title) == "" {
 			return nil, errors.New("glab mr view: missing merge request title")
 		}
+		pr.ObserveBaseBranch(mr.TargetBranch)
+		if err := pr.CheckTarget(); err != nil {
+			return nil, err
+		}
 		title := h.EffectivePRTitle(mr.Title, content.Title)
 		if err := validateMRTitle(title); err != nil {
 			return nil, fmt.Errorf("glab mr update: %w", err)
@@ -365,9 +369,7 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err != nil {
 		return "", err
 	}
-	if pr.BaseBranch == "" {
-		pr.BaseBranch = mr.toPR().BaseBranch
-	}
+	pr.ObserveBaseBranch(mr.TargetBranch)
 	return normalizePRState(mr.State), nil
 }
 

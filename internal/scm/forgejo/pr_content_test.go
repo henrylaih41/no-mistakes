@@ -12,13 +12,13 @@ import (
 func TestPRRawContentAndBodyOnlyUpdate(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{"", strings.Repeat("😀 café\n", 120)} {
-		raw, _ := json.Marshal(map[string]any{"status": 200, "data": map[string]any{"number": 42, "title": "[WIP] Human title", "body": body}})
+		raw, _ := json.Marshal(map[string]any{"status": 200, "data": map[string]any{"number": 42, "title": "[WIP] Human title", "body": body, "base": map[string]string{"ref": "integration"}}})
 		r := &fakeRecorder{responses: []fakeResponse{{stdout: string(raw)}, {stdout: `{"updated":true,"pull_request":` + pullJSON("open", false, testHeadSHA) + `}`}}}
 		h := newTestHost(r)
-		pr := &scm.PR{Number: "42", URL: testPRURL}
+		pr := &scm.PR{Number: "42", URL: testPRURL, BaseBranch: "main"}
 		got, err := h.GetPRContent(context.Background(), pr)
-		if err != nil || got.Body != body || got.Title != "[WIP] Human title" {
-			t.Fatalf("content=%+v err=%v", got, err)
+		if err != nil || got.Body != body || got.Title != "[WIP] Human title" || pr.BaseBranch != "integration" {
+			t.Fatalf("content=%+v base=%q err=%v", got, pr.BaseBranch, err)
 		}
 		want := []string{"api", "GET", "repos/" + testRepo + "/pulls/42", "--base-url", testBaseURL, "--token-env", "FORGEJO_TEST_TOKEN", "--json"}
 		if !reflect.DeepEqual(r.calls[0].args, want) {

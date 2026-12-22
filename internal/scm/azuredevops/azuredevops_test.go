@@ -588,15 +588,16 @@ func TestGetPRState(t *testing.T) {
 		t.Run(tc.raw, func(t *testing.T) {
 			h := newTestHost(map[string]azdoTestResponse{
 				"az repos pr show --id 42 --organization " + testOrg + " --output json": {
-					stdout: fmt.Sprintf(`{"pullRequestId":42,"status":%q}`, tc.raw) + "\n",
+					stdout: fmt.Sprintf(`{"pullRequestId":42,"status":%q,"targetRefName":"refs/heads/integration"}`, tc.raw) + "\n",
 				},
 			})
-			state, err := h.GetPRState(context.Background(), &scm.PR{Number: "42"})
+			pr := &scm.PR{Number: "42", BaseBranch: "main"}
+			state, err := h.GetPRState(context.Background(), pr)
 			if err != nil {
 				t.Fatalf("GetPRState() error = %v", err)
 			}
-			if state != tc.want {
-				t.Fatalf("GetPRState(%q) = %q, want %q", tc.raw, state, tc.want)
+			if state != tc.want || pr.BaseBranch != "integration" {
+				t.Fatalf("GetPRState(%q) = %q, want %q, base = %q", tc.raw, state, tc.want, pr.BaseBranch)
 			}
 		})
 	}

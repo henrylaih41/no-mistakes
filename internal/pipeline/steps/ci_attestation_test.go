@@ -13,6 +13,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/scm"
 	"github.com/kunchenguid/no-mistakes/internal/testgit"
 	"github.com/kunchenguid/no-mistakes/internal/types"
@@ -582,24 +583,9 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 	sctx.Run.Branch = "refs/heads/feature"
 	sctx.Run.PRURL = &prURL
 	setupGateMirror(t, sctx)
-	recordReviewApproval(t, sctx, review.ReviewApprovedHeadSHA)
-
-	for _, name := range []types.StepName{types.StepReview, types.StepTest, types.StepDocument} {
-		sr, err := sctx.DB.InsertStepResult(sctx.Run.ID, name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if name == types.StepReview {
-			if _, err := sctx.DB.InsertRound(db.StepRound{
-				StepResultID: sr.ID, Round: 1, Trigger: "initial", ReviewedHeadSHA: &review.ReviewApprovedHeadSHA, ReviewBase: review.ReviewBase,
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := sctx.DB.UpdateStepStatus(sr.ID, types.StepStatusCompleted); err != nil {
-			t.Fatal(err)
-		}
-	}
+	recordReviewOutcome(t, sctx, review)
+	insertCompletedStep(t, sctx, types.StepTest, "", "")
+	insertCompletedStep(t, sctx, types.StepDocument, "", "")
 
 	bodyFile := filepath.Join(t.TempDir(), "pr-body.md")
 	if err := os.WriteFile(bodyFile, []byte(priorAttestedBody), 0o644); err != nil {
@@ -613,23 +599,29 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 		"FAKE_CLI_LOG="+logFile,
 	)
 
-	sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`)
-	_, err = (&PushStep{}).Execute(sctx)
-	if err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "no-mistakes rerun --base-branch 'main'") {
-		t.Fatalf("expected refusal for a PR targeting main after review against integration, got %v", err)
+	const matchingList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration"}]`
+	for _, mismatch := range [][]string{
+		{`FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`},
+		{matchingList, "FAKE_CLI_PR_BASE=main"},
+		{matchingList, `FAKE_CLI_PR_CONTENT_JSON={"title":"test","body":"","baseRefName":"main"}`},
+	} {
+		sctx.Env = append(env, mismatch...)
+		_, err = (&PushStep{}).Execute(sctx)
+		if err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "no-mistakes rerun --base-branch 'main'") {
+			t.Fatalf("expected refusal for a PR targeting main after review against integration, got %v", err)
+		}
+		assertNoPRWrite(t, logFile)
+		if body, err := os.ReadFile(bodyFile); err != nil || string(body) != priorAttestedBody {
+			t.Fatalf("prior attestation changed on refusal: %s, %v", body, err)
+		}
+		if got := gitCmd(t, upstream, "rev-parse", "refs/heads/feature"); got != priorHead {
+			t.Fatalf("mismatch pushed %s, want unchanged %s", got, priorHead)
+		}
+		if run, err := sctx.DB.GetRun(sctx.Run.ID); err != nil || run.LastPushedSHA != nil {
+			t.Fatalf("publication was recorded on refusal: %+v, %v", run, err)
+		}
 	}
-	assertNoPRWrite(t, logFile)
-	if body, err := os.ReadFile(bodyFile); err != nil || string(body) != priorAttestedBody {
-		t.Fatalf("prior attestation changed on refusal: %s, %v", body, err)
-	}
-	if got := gitCmd(t, upstream, "rev-parse", "refs/heads/feature"); got != priorHead {
-		t.Fatalf("mismatch pushed %s, want unchanged %s", got, priorHead)
-	}
-	if run, err := sctx.DB.GetRun(sctx.Run.ID); err != nil || run.LastPushedSHA != nil {
-		t.Fatalf("publication was recorded on refusal: %+v, %v", run, err)
-	}
-
-	sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration"}]`)
+	sctx.Env = append(env, matchingList)
 	if _, err := (&PushStep{}).Execute(sctx); err != nil {
 		t.Fatalf("push step failed: %v", err)
 	}
@@ -927,59 +919,85 @@ func TestPushStep_DoesNotMintAttestation(t *testing.T) {
 	}
 }
 
-// TestPushStep_SkipsGhOnBaseBranch confirms attestHeadBeforePush skips a
-// direct push to the configured PR base branch entirely, without building an
-// SCM host or making any gh call at all - the PR step never manages a PR
-// there either (see effectivePRBaseBranch), so a base-branch push must not
-// gain a new dependency on an authenticated gh CLI.
-func TestPushStep_SkipsGhOnBaseBranch(t *testing.T) {
+func TestPushStep_ChecksOpenPRForDirectPush(t *testing.T) {
 	upstream := t.TempDir()
 	gitCmd(t, upstream, "init", "--bare")
-
-	dir := t.TempDir()
-	gitCmd(t, dir, "init")
-	gitCmd(t, dir, "config", "user.name", "test")
-	gitCmd(t, dir, "config", "user.email", "test@test.com")
-	gitCmd(t, dir, "checkout", "-b", "main")
-	if err := os.WriteFile(filepath.Join(dir, "init.txt"), []byte("init"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "initial")
-	baseSHA := gitCmd(t, dir, "rev-parse", "HEAD")
+	dir, baseSHA, head := setupGitRepo(t)
 	gitCmd(t, dir, "remote", "add", "origin", upstream)
-	gitCmd(t, dir, "push", "origin", "main")
-
-	if err := os.WriteFile(filepath.Join(dir, "direct.txt"), []byte("direct change\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitCmd(t, dir, "add", "-A")
-	gitCmd(t, dir, "commit", "-m", "direct change")
-	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
-	sctx.Repo.UpstreamURL = "https://github.com/test/repo"
-	sctx.Run.Branch = "refs/heads/main"
+	gitCmd(t, dir, "push", "origin", "main", "main:integration")
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, head, config.Commands{})
+	sctx.Config.PR.BaseBranch = "integration"
+	sctx.Run.Branch = "refs/heads/integration"
 	setupGateMirror(t, sctx)
-	recordReviewApproval(t, sctx, headSHA)
-
-	sctx.Run.PRURL = strptr("https://github.com/test/repo/pull/42")
-	sctx.Env = append(fakeCIGH(t, "OPEN", `[]`), "FAKE_CLI_PR_BASE=integration")
-	if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "rerun --base-branch 'integration'") {
-		t.Fatalf("expected refusal for saved PR against integration, got %v", err)
-	}
-	if got := gitCmd(t, upstream, "rev-parse", "main"); got != baseSHA {
-		t.Fatalf("mismatch pushed %s, want unchanged %s", got, baseSHA)
+	recordReviewApproval(t, sctx, head)
+	logFile := filepath.Join(t.TempDir(), "gh.log")
+	env := append(fakeCIGH(t, "OPEN", "[]"), "FAKE_CLI_LOG="+logFile)
+	for _, saved := range []bool{false, true} {
+		if saved {
+			sctx.Run.PRURL = strptr("https://github.com/test/repo/pull/42")
+			sctx.Env = append(env, "FAKE_CLI_PR_BASE=main")
+		} else {
+			sctx.Env = append(env, `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`)
+		}
+		if _, err := (&PushStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "integration") || !strings.Contains(err.Error(), "rerun --base-branch 'main'") {
+			t.Fatalf("expected refusal for PR targeting main (saved=%t), got %v", saved, err)
+		}
+		if got := gitCmd(t, upstream, "rev-parse", "integration"); got != baseSHA {
+			t.Fatalf("mismatch pushed %s, want unchanged %s", got, baseSHA)
+		}
 	}
 	sctx.Run.PRURL = nil
-	logFile := filepath.Join(t.TempDir(), "gh.log")
-	sctx.Env = append(fakeCIGH(t, "OPEN", `[]`), "FAKE_CLI_LOG="+logFile)
-
+	sctx.Env = env
 	if _, err := (&PushStep{}).Execute(sctx); err != nil {
-		t.Fatalf("push step failed: %v", err)
+		t.Fatal(err)
 	}
+	if got := gitCmd(t, upstream, "rev-parse", "integration"); got != head {
+		t.Fatalf("direct push without PR published %s, want %s", got, head)
+	}
+	if out, err := (&PRStep{}).Execute(sctx); err != nil || !out.Skipped {
+		t.Fatalf("self-targeting PR step = %+v, %v", out, err)
+	}
+	log, err := os.ReadFile(logFile)
+	if err != nil || !strings.Contains(string(log), "pr list --head integration ") || strings.Contains(string(log), "pr edit") || strings.Contains(string(log), "pr create") {
+		t.Fatalf("expected only discovery for direct push: %s, %v", log, err)
+	}
+}
 
-	if logData, err := os.ReadFile(logFile); err == nil && len(logData) > 0 {
-		t.Fatalf("expected no gh invocation at all for a direct push to the base branch:\n%s", logData)
+func TestPublicationRequiresRecordedBranchForApprovedHead(t *testing.T) {
+	upstream := t.TempDir()
+	gitCmd(t, upstream, "init", "--bare")
+	dir, baseSHA, head := setupGitRepo(t)
+	gitCmd(t, dir, "remote", "add", "origin", upstream)
+	gitCmd(t, dir, "push", "origin", "main", "main:feature", "main:integration")
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, head, config.Commands{})
+	sctx.Config.PR.BaseBranch = "integration"
+	setupGateMirror(t, sctx)
+	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "integration")
+	sctx.Env = env
+	if err := sctx.DB.UpdateRunReviewApprovedHeadSHA(sctx.Run.ID, head); err != nil {
+		t.Fatal(err)
+	}
+	for _, legacyRound := range []bool{false, true} {
+		if legacyRound {
+			recordReviewOutcome(t, sctx, &pipeline.StepOutcome{ReviewApprovedHeadSHA: head})
+		}
+		checkRefusal := func(step types.StepName, err error) {
+			t.Helper()
+			if err == nil || !strings.Contains(err.Error(), "no recorded base branch") || !strings.Contains(err.Error(), "no-mistakes rerun") {
+				t.Fatalf("%s with legacy round %t: expected fresh review guidance, got %v", step, legacyRound, err)
+			}
+		}
+		_, err := (&PushStep{}).Execute(sctx)
+		checkRefusal(types.StepPush, err)
+		_, err = (&CIStep{}).publishRepair(sctx, head)
+		checkRefusal(types.StepCI, err)
+		_, err = (&PRStep{}).Execute(sctx)
+		checkRefusal(types.StepPR, err)
+	}
+	if got := gitCmd(t, upstream, "rev-parse", "feature"); got != baseSHA {
+		t.Fatalf("missing review branch pushed %s, want unchanged %s", got, baseSHA)
+	}
+	if log, err := os.ReadFile(logFile); err == nil && len(log) != 0 {
+		t.Fatalf("expected refusal before contacting host, got %s", log)
 	}
 }
