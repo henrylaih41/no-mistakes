@@ -194,6 +194,9 @@ func TestPRStep_PrefersPersistedPRWhenFindPRReturnsSibling(t *testing.T) {
 		t.Fatal(readErr)
 	}
 	ghLog := string(logData)
+	if strings.Contains(ghLog, "--json baseRefName") {
+		t.Fatalf("expected the content read to supply the persisted PR target, got:\n%s", ghLog)
+	}
 	if strings.Contains(ghLog, "pr edit 99") {
 		t.Fatalf("sibling FindPR hit must not be mutated, got:\n%s", ghLog)
 	}
@@ -202,6 +205,38 @@ func TestPRStep_PrefersPersistedPRWhenFindPRReturnsSibling(t *testing.T) {
 	}
 	if strings.Contains(ghLog, "pr create") {
 		t.Fatalf("owned PR must be updated, not duplicated, got:\n%s", ghLog)
+	}
+}
+
+func TestPRStep_OverrideRequiresTargetFromExistingPR(t *testing.T) {
+	t.Parallel()
+	dir, base, head := setupGitRepo(t)
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, base, head, config.Commands{})
+	sctx.Run.PRBaseBranch = strptr("main")
+	recordReviewApproval(t, sctx, head)
+	env, logFile := fakeGH(t, "https://github.com/test/repo/pull/42")
+	sctx.Env = env
+	if err := attestHeadBeforePush(sctx, head, nil); err == nil || !strings.Contains(err.Error(), "cannot confirm") {
+		t.Fatalf("expected pre-push refusal without a target for the override, got %v", err)
+	}
+	if _, err := (&PRStep{}).Execute(sctx); err == nil || !strings.Contains(err.Error(), "cannot confirm") {
+		t.Fatalf("expected refusal without a target for the override, got %v", err)
+	}
+	assertNoPRWrite(t, logFile)
+}
+
+func TestBindExistingPR_DiscardsClosedListing(t *testing.T) {
+	t.Parallel()
+	owned := "https://github.com/test/repo/pull/42"
+	sctx := &pipeline.StepContext{Run: &db.Run{Branch: "refs/heads/feature", PRURL: &owned}}
+	pr := &scm.PR{Number: "42", URL: owned, BaseBranch: "main"}
+	host := &prStateHost{state: scm.PRStateClosed}
+	if got, err := bindExistingPR(context.Background(), sctx, host, pr, "main"); err != nil || got != nil {
+		t.Fatalf("closed listing selected for update: %+v, %v", got, err)
+	}
+	sctx.Run.PRBaseBranch = strptr("main")
+	if got, err := bindExistingPR(context.Background(), sctx, host, pr, "main"); err == nil || got != nil {
+		t.Fatalf("expected stale identity refusal for an ordinary override: %+v, %v", got, err)
 	}
 }
 

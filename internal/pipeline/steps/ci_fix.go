@@ -826,7 +826,7 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 	if pr == nil || branch == baseBranch {
 		return nil
 	}
-	if err := restampPRAttestationWithSteps(sctx.Ctx, host, pr, headSHA, steps, sctx.Log, attestationPolicyFrom(sctx)); err != nil {
+	if err := restampPRAttestationWithSteps(sctx, host, pr, headSHA, steps); err != nil {
 		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
 	}
 	return nil
@@ -847,7 +847,7 @@ func attestationPolicyFrom(sctx *pipeline.StepContext) pipelineAttestationPolicy
 // failed: missing-reader is not a settlement miss. All currently supported
 // providers have readers; this keeps the optional-interface fallback intact.
 func restampPRAttestation(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, logfn func(string)) error {
-	return restampPRAttestationWithSteps(ctx, host, pr, newHeadSHA, nil, logfn, pipelineAttestationPolicy{})
+	return restampPRAttestationWithSteps(&pipeline.StepContext{Ctx: ctx, Log: logfn}, host, pr, newHeadSHA, nil)
 }
 
 // restampPRAttestationWithSteps is restampPRAttestation with an explicit step
@@ -856,7 +856,9 @@ func restampPRAttestation(ctx context.Context, host scm.Host, pr *scm.PR, newHea
 // them outright. allow_test_command_override always comes from policy, never
 // from the previous attestation. See attestHeadBeforePush for why a caller
 // picks one steps argument over the other.
-func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, steps []*db.StepResult, logfn func(string), policy pipelineAttestationPolicy) error {
+func restampPRAttestationWithSteps(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, newHeadSHA string, steps []*db.StepResult) error {
+	ctx, logfn := sctx.Ctx, sctx.Log
+	policy := attestationPolicyFrom(sctx)
 	reader, ok := host.(scm.PRContentReader)
 	if !ok || pr == nil {
 		if logfn != nil && !ok {
@@ -869,6 +871,9 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 	for attempt := 1; attempt <= attempts; attempt++ {
 		content, err := readPublicationContent(ctx, reader, pr)
 		if err == nil {
+			if err := requireOverrideTarget(sctx, pr); err != nil {
+				return err
+			}
 			updated, rebound, rebindErr := rebindOwnedPRAttestation(content.Body, newHeadSHA, steps, policy)
 			if rebindErr != nil {
 				return fmt.Errorf("rebind PR appendix: %w", rebindErr)

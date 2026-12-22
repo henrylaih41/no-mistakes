@@ -8,6 +8,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 // The integration branch already has the template's first change. Only the
@@ -61,6 +62,38 @@ func TestReviewStep_ScopesAgainstPRBase(t *testing.T) {
 			scope := fmt.Sprintf("branch changes between %s and %s", wantBase, head)
 			if !strings.Contains(prompt, scope) || !strings.Contains(prompt, "- base branch: "+tc.wantBranch+"\n") {
 				t.Fatalf("review prompt must name %s and scope the review to %q", tc.wantBranch, scope)
+			}
+			if tc.override != "" {
+				return
+			}
+
+			recordReviewOutcome(t, sctx, out)
+			sctx.Config.PR.BaseBranch = "integration"
+			if tc.wantBranch == "integration" {
+				sctx.Config.PR.BaseBranch = "main"
+			}
+			sctx.Config.Commands = config.Commands{Test: "exit 0", Lint: "exit 0"}
+			sctx.Fixing = true
+			sctx.PreviousFindings = `{"findings":[{"severity":"warning","description":"repair the change","action":"ask-user"}]}`
+			gate := &CustomGateStep{Gate: config.Gate{Name: "check", After: types.StepLint, Command: "exit 0"}}
+			for _, step := range []pipeline.Step{&TestStep{}, &DocumentStep{}, &LintStep{}, gate} {
+				t.Run(string(step.Name())+" repair after config change", func(t *testing.T) {
+					start := len(ag.calls)
+					if _, err := step.Execute(sctx); err != nil {
+						t.Fatal(err)
+					}
+					if len(ag.calls) == start {
+						t.Fatal("expected a repair turn")
+					}
+					for _, call := range ag.calls[start:] {
+						if !strings.Contains(call.Prompt, "- base commit: "+wantBase+"\n") {
+							t.Fatalf("%s must compare against %s on %s", call.Purpose, wantBase, tc.wantBranch)
+						}
+						if step.Name() == types.StepDocument && !strings.Contains(call.Prompt, "- base branch: "+tc.wantBranch+"\n") {
+							t.Fatalf("document repair must name the reviewed branch %s", tc.wantBranch)
+						}
+					}
+				})
 			}
 		})
 	}

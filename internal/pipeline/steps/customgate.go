@@ -45,8 +45,7 @@ func (s *CustomGateStep) runFixTurn(sctx *pipeline.StepContext) (string, error) 
 	if !sctx.Fixing {
 		return "", nil
 	}
-	baseBranch := effectivePRBaseBranch(sctx)
-	baseSHA, _, err := resolveBranchBaseSHA(sctx.Ctx, sctx, baseBranch)
+	base, err := resolveCheckBase(sctx)
 	if err != nil {
 		return "", err
 	}
@@ -73,7 +72,7 @@ Rules:
 - Keep the summary under 10 words.%s`,
 		s.Gate.Name,
 		sctx.Run.Branch,
-		baseSHA,
+		base.SHA,
 		sctx.Run.HeadSHA,
 		requirement,
 		executionContextPromptSection(sctx.WorkDir)+roundHistoryPromptSection(sctx)+userIntentPromptSection(sctx)+designContextPromptSection(sctx),

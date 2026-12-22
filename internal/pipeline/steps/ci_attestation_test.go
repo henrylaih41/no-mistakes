@@ -600,8 +600,9 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 	)
 
 	const matchingList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"integration"}]`
+	const staleList = `FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`
 	for _, mismatch := range [][]string{
-		{`FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`},
+		{staleList},
 		{matchingList, "FAKE_CLI_PR_BASE=main"},
 		{matchingList, `FAKE_CLI_PR_CONTENT_JSON={"title":"test","body":"","baseRefName":"main"}`},
 	} {
@@ -621,9 +622,12 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 			t.Fatalf("publication was recorded on refusal: %+v, %v", run, err)
 		}
 	}
-	sctx.Env = append(env, matchingList)
+	sctx.Env = append(env, staleList, "FAKE_CLI_PR_BASE=integration")
 	if _, err := (&PushStep{}).Execute(sctx); err != nil {
 		t.Fatalf("push step failed: %v", err)
+	}
+	if log, err := os.ReadFile(logFile); err != nil || strings.Contains(string(log), "--json baseRefName") {
+		t.Fatalf("expected the content read to supply the target: %s, %v", log, err)
 	}
 
 	remoteHead := gitCmd(t, upstream, "rev-parse", "refs/heads/feature")
@@ -644,6 +648,40 @@ func TestPushStep_AttestsHeadBeforePush(t *testing.T) {
 	}
 	if got, out := runVerifyPy(t, updated, priorHead); got != "failure" {
 		t.Fatalf("the new attestation unexpectedly passed at the OLD head - a check reading the body before the push lands must still see a mismatch, got %s\n%s", got, out)
+	}
+}
+
+func TestAttestHeadBeforePush_DirectPushWithSavedPR(t *testing.T) {
+	t.Parallel()
+	dir, base, head := setupGitRepo(t)
+	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, base, head, config.Commands{})
+	sctx.Run.PRBaseBranch = strptr("feature")
+	sctx.Run.PRURL = strptr("https://github.com/test/repo/pull/42")
+	recordReviewApproval(t, sctx, head)
+	const listed = `[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"feature"}]`
+	for _, tc := range []struct {
+		name, state, list, stateErr, wantError string
+	}{
+		{"closed before discovery", "CLOSED", "[]", "", ""},
+		{"merged after discovery", "MERGED", listed, "", ""},
+		{"unknown state", "UNKNOWN", listed, "", "cannot confirm"},
+		{"lookup failure", "", "[]", "lookup failed", "lookup failed"},
+		{"different open PR", "CLOSED", `[{"number":99,"url":"https://github.com/test/repo/pull/99","baseRefName":"feature"}]`, "", "stale"},
+		{"open with newer target", "OPEN", listed, "", "rerun --base-branch 'main'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "gh.log")
+			sctx.Env = append(fakeCIGH(t, tc.state, "[]"), "FAKE_CLI_LOG="+logFile,
+				"FAKE_CLI_PR_LIST_JSON="+tc.list, "FAKE_CLI_PR_BASE=main", "FAKE_CLI_STATE_ERR="+tc.stateErr)
+			err := attestHeadBeforePush(sctx, head, nil)
+			if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("direct push error = %v, want %q", err, tc.wantError)
+			}
+			log, err := os.ReadFile(logFile)
+			if err != nil || !strings.Contains(string(log), "--json state") || strings.Contains(string(log), "--json title,body") || strings.Contains(string(log), "pr edit") {
+				t.Fatalf("expected state lookup without a content read or edit: %s, %v", log, err)
+			}
+		})
 	}
 }
 

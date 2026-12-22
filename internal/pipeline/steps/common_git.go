@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/safeurl"
@@ -36,6 +37,22 @@ func resolveBaseSHA(ctx context.Context, workDir, baseSHA, defaultBranch string)
 		return mb
 	}
 	return git.EmptyTreeSHA
+}
+
+func resolveCheckBase(sctx *pipeline.StepContext) (db.ReviewBase, error) {
+	var branch string
+	if head := sctx.Run.ReviewApprovedHeadSHA; head != nil && strings.TrimSpace(*head) != "" {
+		var err error
+		branch, _, err = sctx.DB.ApprovedReviewBaseBranch(sctx.Run.ID)
+		if err != nil {
+			return db.ReviewBase{}, fmt.Errorf("read reviewed PR base branch: %w", err)
+		}
+	}
+	if branch == "" {
+		branch = effectivePRBaseBranch(sctx)
+	}
+	base, _, err := resolveBranchBaseSHA(sctx.Ctx, sctx, branch)
+	return db.ReviewBase{Branch: branch, SHA: base}, err
 }
 
 // resolveBranchBaseSHA finds the merge base with the selected PR target so

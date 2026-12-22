@@ -20,8 +20,7 @@ func (s *LintStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 		return nil, err
 	}
 	ctx := sctx.Ctx
-	baseBranch := effectivePRBaseBranch(sctx)
-	baseSHA, _, err := resolveBranchBaseSHA(ctx, sctx, baseBranch)
+	base, err := resolveCheckBase(sctx)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +62,7 @@ Rules:
 - The summary must be one concise sentence fragment suitable for a git commit subject.
 - Keep the summary under 10 words.%s`,
 			sctx.Run.Branch,
-			baseSHA,
+			base.SHA,
 			sctx.Run.HeadSHA,
 			reassessHistory,
 		)
@@ -134,7 +133,7 @@ Rules:
 - The summary must be one concise sentence fragment suitable for a git commit subject.
 - Keep the summary under 10 words.%s`,
 			sctx.Run.Branch,
-			baseSHA,
+			base.SHA,
 			sctx.Run.HeadSHA,
 			historySection,
 		)

@@ -139,6 +139,9 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			if err != nil {
 				return nil, fmt.Errorf("read existing PR before publication: %w", err)
 			}
+			if err := requireOverrideTarget(sctx, existing); err != nil {
+				return nil, err
+			}
 		} else if template != "" {
 			return nil, fmt.Errorf("provider cannot read existing PR content for author-safe template updates")
 		}
@@ -274,25 +277,36 @@ func publicationBaseBranch(sctx *pipeline.StepContext) (string, error) {
 }
 
 func bindExistingPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, reviewed string) (*scm.PR, error) {
-	existing, err := selectOpenPR(ctx, sctx, host, discovered)
+	direct := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/") == reviewed
+	existing, err := selectOpenPR(ctx, sctx, host, discovered, direct)
 	if err != nil || existing == nil {
 		return nil, err
 	}
 	existing.ReviewedBaseBranch = reviewed
 	if reader, ok := host.(scm.PRBaseBranchReader); ok {
+		if _, readsContent := host.(scm.PRContentReader); readsContent && !direct {
+			return existing, nil
+		}
 		base, err := reader.GetPRBaseBranch(ctx, existing)
 		if err != nil {
 			return nil, fmt.Errorf("read pull request %s base branch: %w", existing.Description(), err)
 		}
 		existing.ObserveBaseBranch(base)
 	}
-	if runPRBaseBranch(sctx) != "" && strings.TrimSpace(existing.BaseBranch) == "" {
-		return nil, fmt.Errorf("cannot confirm that pull request %s targets the requested branch %q", existing.Description(), reviewed)
+	if err := requireOverrideTarget(sctx, existing); err != nil {
+		return nil, err
 	}
 	if err := existing.CheckTarget(); err != nil {
 		return nil, err
 	}
 	return existing, nil
+}
+
+func requireOverrideTarget(sctx *pipeline.StepContext, pr *scm.PR) error {
+	if runPRBaseBranch(sctx) != "" && strings.TrimSpace(pr.BaseBranch) == "" {
+		return fmt.Errorf("cannot confirm that pull request %s targets the requested branch %q", pr.Description(), pr.ReviewedBaseBranch)
+	}
+	return nil
 }
 
 func readPublicationContent(ctx context.Context, reader scm.PRContentReader, pr *scm.PR) (scm.PRContent, error) {
@@ -314,7 +328,7 @@ func updatePublication(ctx context.Context, host scm.Host, pr *scm.PR, content s
 	return updated, pr.CheckTarget()
 }
 
-func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR) (*scm.PR, error) {
+func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, direct bool) (*scm.PR, error) {
 	owned := runPRURL(sctx)
 	if owned == "" {
 		return discovered, nil
@@ -330,16 +344,26 @@ func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host
 	if err != nil {
 		return nil, fmt.Errorf("read persisted pull request %s state: %w", owned, err)
 	}
-	if state != scm.PRStateOpen {
+	switch state {
+	case scm.PRStateClosed, scm.PRStateMerged:
+		if ownedPR == discovered {
+			discovered = nil
+		}
+		if direct && discovered == nil {
+			return nil, nil
+		}
 		if runPRBaseBranch(sctx) != "" {
 			return nil, fmt.Errorf("persisted pull request %s is stale (%s), refusing to update another pull request", owned, strings.ToLower(string(state)))
 		}
 		return discovered, nil
+	case scm.PRStateOpen:
+		if ownedPR != discovered && sctx.Log != nil {
+			sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, discovered.Description()))
+		}
+		return ownedPR, nil
+	default:
+		return nil, fmt.Errorf("cannot confirm persisted pull request %s state: %q", owned, state)
 	}
-	if ownedPR != discovered && sctx.Log != nil {
-		sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, discovered.Description()))
-	}
-	return ownedPR, nil
 }
 
 func prFromOwnedURL(owned string) *scm.PR {

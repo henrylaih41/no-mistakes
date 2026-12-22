@@ -33,7 +33,7 @@ Review flags every newly added violation and requires same-pattern tests encount
 ## Branch scope
 
 The run's `--base-branch` takes precedence over [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch). If neither is set, the pipeline uses the repository's default branch.
-Review, Test, Document, Lint and fixes for repository gates use the same base branch as Rebase and PR drafting. Review and Document name it in their prompts.
+Rebase and each new Review use that selection. Once Review approves a head, Test, Document, Lint, repository gate fixes and PR drafting use the branch recorded for that approval, even if the settings change before the run resumes. Checks before approval use the current selection. Review and Document name the branch in their prompts.
 
 Each step that computes a branch diff, including CI repair, fetches the current target tip into a temporary ref. This leaves the remote-tracking ref that protects Push unchanged. If the fetch fails or the fetched commit and the worktree head have no merge base, the step stops. The diff covers all changes since that merge base, including work from earlier pushes.
 For example, if `integration` already adds two files to `main` and your branch adds one more, a review targeting `integration` checks only the file you added. The default branch still supplies the trusted configuration.
@@ -284,7 +284,7 @@ Creates or updates a pull request.
 - A legacy or manually edited non-GitHub repo record has `fork_url` set, because fork MR/PR routing is currently GitHub-only
 
 **Behavior:**
-- Looks up open PRs by source branch alone, so a change to the configured target cannot hide an existing PR. If the run has a saved PR URL, it prefers that PR after confirming it is open. A run with an explicit override stops if its saved PR has closed or merged.
+- Looks up open PRs by source branch alone, so a change to the configured target cannot hide an existing PR. If the run has a saved PR URL, it prefers that PR after confirming it is open. A run with an explicit override stops if its saved PR has closed or merged, except for a direct push to the reviewed base branch with no other open PR. A failed state lookup stops publication.
 - Retries the PR host availability check, the existing-PR lookup, state and base binding, base fetch, content reads, create and update after a forge 5xx or timeout, on the same schedule as Push. Before retrying a create, it looks the branch up again, and a PR that is there (the create succeeded and only its reply failed) is used instead of opening a second one; a failed lookup means unknown and spends the backoff without creating. A retried update of a templated PR is accepted only when the PR then carries the written body and the provider-effective title. A forge 4xx fails at once.
 - Creates a new PR against the reviewed branch or updates the existing PR in place. Before editing, the gate checks the latest nonempty target the forge reported for that PR, including any change confirmed after drafting. If it differs from the branch Review checked, publication stops. Neither a configuration change nor `--base-branch` retargets an open PR. The error names both branches. For example, if the PR targets `main`, run `no-mistakes rerun --base-branch main` from the source branch.
 - If existing-PR discovery fails or its provider response cannot be decoded and validated as a PR listing for the configured repository, stops instead of treating the result as no PR and creating a duplicate.
