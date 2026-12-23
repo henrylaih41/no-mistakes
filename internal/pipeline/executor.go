@@ -264,7 +264,7 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 	// Create step result records in DB
 	stepRecords := make(map[types.StepName]*db.StepResult)
 	for _, step := range e.steps {
-		sr, err := e.db.InsertStepResult(run.ID, step.Name())
+		sr, err := e.db.InsertStepResultWithSkip(run.ID, step.Name(), e.skips[step.Name()])
 		if err != nil {
 			return e.failRun(run, repo, fmt.Errorf("insert step result: %w", err))
 		}
@@ -281,11 +281,9 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		}
 
 		sr := stepRecords[step.Name()]
-		if e.skips[step.Name()] {
-			if err := e.db.CompleteStepWithStatus(sr.ID, types.StepStatusSkipped, 0, 0, ""); err != nil {
-				return e.failRun(run, repo, fmt.Errorf("skip step %s: %w", step.Name(), err), ctx)
-			}
-			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, step.Name(), string(types.StepStatusSkipped), "", "", nil)
+		if skipped, err := e.applyRequestedSkip(run, repo, sr); err != nil {
+			return e.failRun(run, repo, err, ctx)
+		} else if skipped {
 			continue
 		}
 		state, err := e.durableExecutionState(sr.ID)
@@ -327,6 +325,18 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 		return e.failRun(run, repo, fmt.Errorf("update run status: %w", err))
 	}
 	return nil
+}
+
+func (e *Executor) applyRequestedSkip(run *db.Run, repo *db.Repo, sr *db.StepResult) (bool, error) {
+	skip, err := sr.RequestedSkip()
+	if err != nil || !skip {
+		return false, err
+	}
+	if err := e.db.CompleteStepWithStatus(sr.ID, types.StepStatusSkipped, 0, 0, ""); err != nil {
+		return false, fmt.Errorf("skip step %s: %w", sr.StepName, err)
+	}
+	e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, sr.StepName, string(types.StepStatusSkipped), "", "", nil)
+	return true, nil
 }
 
 func (e *Executor) stepIndex(name types.StepName) (int, error) {
@@ -727,6 +737,9 @@ func (e *Executor) recoveredGate(runID string) (*recoveredGate, error) {
 		if result.StepName != e.steps[index].Name() {
 			return nil, fmt.Errorf("recovered step %d is %q, want %q", index, result.StepName, e.steps[index].Name())
 		}
+		if _, err := result.RequestedSkip(); err != nil {
+			return nil, fmt.Errorf("%w. Start a new run with the intended --skip options", err)
+		}
 		if result.Status == types.StepStatusAwaitingApproval || result.Status == types.StepStatusFixReview {
 			if gate != nil || result.FindingsJSON == nil || result.StartedAt == nil || result.DurationMS == nil || result.AgentPID != nil {
 				return nil, fmt.Errorf("recovered approval gate is incomplete")
@@ -794,6 +807,11 @@ func (e *Executor) executeRecoveredRemainder(ctx context.Context, run *db.Run, r
 			return e.failRun(run, repo, fmt.Errorf("recovered step plan changed at %d", index), ctx)
 		}
 		if results[index].Status == types.StepStatusSkipped {
+			continue
+		}
+		if skipped, err := e.applyRequestedSkip(run, repo, results[index]); err != nil {
+			return e.failRun(run, repo, err, ctx)
+		} else if skipped {
 			continue
 		}
 		state, stateErr := e.durableExecutionState(results[index].ID)

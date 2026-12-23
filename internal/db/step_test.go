@@ -7,7 +7,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
-func TestAutomaticSkipReasonMigration(t *testing.T) {
+func TestSkipMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.sqlite")
 	d, err := Open(path)
 	if err != nil {
@@ -22,6 +22,9 @@ func TestAutomaticSkipReasonMigration(t *testing.T) {
 	if _, err := d.sql.Exec("ALTER TABLE step_results DROP COLUMN skip_reason"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.sql.Exec("ALTER TABLE step_results DROP COLUMN skip_requested"); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +35,9 @@ func TestAutomaticSkipReasonMigration(t *testing.T) {
 	got, err := legacy.GetStepResult(step.ID)
 	if err != nil || got.SkipReason != nil {
 		t.Fatalf("legacy read = %+v, %v", got, err)
+	}
+	if _, err := got.RequestedSkip(); err == nil {
+		t.Fatal("legacy read inferred a skip decision")
 	}
 	_ = legacy.Close()
 	d, err = Open(path)
@@ -46,12 +52,37 @@ func TestAutomaticSkipReasonMigration(t *testing.T) {
 	if err != nil || got.Status != types.StepStatusSkipped || got.SkipReason == nil || *got.SkipReason != "provider unavailable" {
 		t.Fatalf("migrated skip = %+v, %v", got, err)
 	}
+	if _, err := got.RequestedSkip(); err == nil {
+		t.Fatal("migration inferred a launch decision from an automatic skip")
+	}
 	if err := d.CompleteStep(step.ID, 0, 15, "ci.log"); err != nil {
 		t.Fatal(err)
 	}
 	got, err = d.GetStepResult(step.ID)
 	if err != nil || got.SkipReason != nil {
 		t.Fatalf("completed step retained automatic skip cause: %+v, %v", got, err)
+	}
+
+	// A new run on the same database must distinguish an explicit skip
+	// from a step that should run, even before either step starts.
+	fresh, err := d.InsertRun(repo.ID, "next", "new", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []types.StepName{types.StepTest, types.StepPush} {
+		if _, err := d.InsertStepResultWithSkip(fresh.ID, name, name == types.StepPush); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps, err := d.GetStepsByRun(fresh.ID)
+	if err != nil || len(steps) != 2 {
+		t.Fatalf("new run steps = %+v, error = %v", steps, err)
+	}
+	for _, s := range steps {
+		skip, err := s.RequestedSkip()
+		if err != nil || skip != (s.StepName == types.StepPush) || s.SkipReason != nil {
+			t.Fatalf("%s skip = %t, reason = %v, error = %v", s.StepName, skip, s.SkipReason, err)
+		}
 	}
 }
 

@@ -1348,6 +1348,13 @@ func (m *RunManager) startRunWithIntentSourceLocked(ctx context.Context, repo *d
 		trackStartFailure("daemon_shutdown")
 		return "", fmt.Errorf("daemon is shutting down")
 	}
+	// Direct IPC callers can bypass the CLI parser. Refuse a bad request
+	// before it can supersede another run.
+	for _, step := range skipSteps {
+		if !types.IsCoreStepName(step) {
+			return "", fmt.Errorf("unknown step %q", step)
+		}
+	}
 	// Best-effort only: a clone's remotes may change after init. Refresh the
 	// registered URLs before constructing any run-owned Git operation, but keep
 	// the exact prior repo value and continue when discovery, validation, or the

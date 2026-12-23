@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS step_results (
     run_id           TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     step_name        TEXT NOT NULL,
     step_order       INTEGER NOT NULL,
+    skip_requested   INTEGER,
     status           TEXT NOT NULL DEFAULT 'pending',
     exit_code        INTEGER,
     duration_ms      INTEGER,
@@ -353,6 +354,9 @@ var migrationStatements = []string{
 	// restart, resume, and axi status/logs on an already-terminal run.
 	`ALTER TABLE step_results ADD COLUMN override_reason TEXT`,
 	`ALTER TABLE step_results ADD COLUMN skip_reason TEXT`,
+	// A pre-upgrade row cannot tell us whether the caller wanted a pending
+	// step to run. Leave that decision unknown, even on an unfinished run.
+	`ALTER TABLE step_results ADD COLUMN skip_requested INTEGER`,
 	// Session-fidelity telemetry columns (all nullable so pre-existing rows read
 	// back as unknown, never a fabricated zero).
 	`ALTER TABLE agent_invocations ADD COLUMN model_provider TEXT`,
