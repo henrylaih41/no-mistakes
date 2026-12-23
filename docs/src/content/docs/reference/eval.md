@@ -44,11 +44,11 @@ Automatic collection and `eval capture` do the same freeze, so a case is equally
 
 Automatic collection also runs the false-negative path for a defect CI surfaced. When a finished run's CI step reports a real code finding - a failing check the provider attributes to the job (`ci-check`) or a review bot's comment about the change (`ci-review-bot`) - that auto-fix or the user selected, the following fix round records a published repair, and post-repair checks pass, that finding is by definition a Review false negative: Review passed green and missed it. It is ingested as false-negative gold (`recorded-ci-false-negative`) onto the run's green review case, reading only the structured finding the CI step already persisted per round (its category, check identity, and any file/line the finding recorded). It never enriches from log text, never fabricates a location the finding did not carry, and makes no head/commit or cross-run judgement - a real defect that slipped a green Review is a valid case regardless of which commit introduced it. Excluded are `ci-transient` and other provider/infrastructure failures (no code change clears them), merge conflicts, repairs that produced or published no change, no-CI declarations, terminal PR completion before checks pass, and any finding the human dismissed at the gate rather than fixing. Re-ingesting the same run is a no-op. Like automatic review-case collection, this requires `eval.auto_capture` and `eval.capture_provenance`.
 
-A run is skipped when there is nothing honest to freeze: no Review step, no finished pass, a gate decision the human has not made yet, or rounds recorded before provenance was on. An incomplete later review round (no recorded findings) is skipped so a completed sibling of the same run can still be captured. Capturing a run with nothing capturable reports the reason instead of freezing an incomplete label; for a parked Review, retry after the decision is recorded.
+Capture requires a finished Review pass with recorded findings and its own reviewed commit. If a protected path stops a fix before the reviewer runs, the refusal stays in the round history. Capture skips that round and keeps completed passes and their labels. If the run has no eligible pass, lacks configuration provenance or still needs a gate decision, `eval capture` reports the reason. For a parked Review, retry after the decision is recorded.
 
 A case includes:
 
-- the reviewed commit, base, and trusted-config commit pinned at capture
+- the reviewed commit, the round’s target branch (`review_base_branch`) and merge base (`base_sha`), and the trusted configuration commit from the default branch
 - agent-neutral global configuration and the effective repository configuration frozen at capture
 - the original run, step, review-round, decision, and local invocation-metric records
 - the run's pinned [design context](/no-mistakes/reference/global-config/#design_context), when it had one
@@ -123,6 +123,8 @@ A candidate is `agent,model=<model>[,effort=<level>]`. The fields are the same h
 When a harness reports the model it served, replay verifies the model name against the requested candidate. Only the final segment after `/` is compared; provider metadata and preceding path segments are ignored. For example, Pi may report model `grok-4.6` and provider `xai` for a candidate requested as `openai/grok-4.6`. That is a match, while a different model name fails the replay. Keep the provider-qualified candidate rather than reducing it to a bare-model workaround.
 
 Effort is part of the candidate identity, so `codex,model=gpt-5.4,effort=low` and `codex,model=gpt-5.4,effort=high` are reported as two candidates rather than collapsing into one.
+
+Capture uses the merge base recorded by each Review round for the changed paths, file and line counts, and case classification. The old commit from the push and the trusted configuration commit remain separate. Replay uses the pinned merge base and recorded branch offline, even if the target moves. Older cases use their saved base and repository default branch.
 
 The replay restores each case into a fresh temporary bare gate and worktree, then invokes only the existing Review step. Push, PR, CI, test, lint, document, and fix loops are outside this subject under test.
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/safeurl"
@@ -38,30 +39,42 @@ func resolveBaseSHA(ctx context.Context, workDir, baseSHA, defaultBranch string)
 	return git.EmptyTreeSHA
 }
 
-// resolveBranchBaseSHA returns the branch base commit relative to the default
-// branch when possible. This keeps pipeline steps scoped to the full branch,
-// not just the last pushed delta. It fetches the default branch's current
-// remote tip first (same pattern as resolveRunDefaultBranchTip) so the
-// merge-base is computed against the live base, not whatever origin/<base>
-// happened to be sitting at in the worktree - a stale local ref otherwise
-// drafts PR content (and other consumers) against an outdated base and pulls
-// in unrelated commits that already landed there.
-//
-// A fetch failure is refused rather than degraded: falling back to the
-// worktree's cached origin/<base> ref on fetch failure would silently
-// reintroduce the exact stale-base bug this helper exists to eliminate, one
-// layer down. Callers return the error, which fails the step instead of
-// validating or drafting content against unverified base state.
-func resolveBranchBaseSHA(ctx context.Context, sctx *pipeline.StepContext, fallbackBaseSHA, defaultBranch string) (string, error) {
-	if strings.TrimSpace(defaultBranch) != "" {
-		if err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch); err != nil {
-			return "", fmt.Errorf("fetch default branch %q to resolve branch base: %w", defaultBranch, err)
+func resolveCheckBase(sctx *pipeline.StepContext) (db.ReviewBase, error) {
+	var branch string
+	if head := sctx.Run.ReviewApprovedHeadSHA; head != nil && strings.TrimSpace(*head) != "" {
+		var err error
+		branch, _, err = sctx.DB.ApprovedReviewBaseBranch(sctx.Run.ID)
+		if err != nil {
+			return db.ReviewBase{}, fmt.Errorf("read reviewed PR base branch: %w", err)
 		}
 	}
-	if mb := mergeBaseWithDefaultBranch(ctx, sctx.WorkDir, defaultBranch); mb != "" {
-		return mb, nil
+	if branch == "" {
+		branch = effectivePRBaseBranch(sctx)
 	}
-	return resolveBaseSHA(ctx, sctx.WorkDir, fallbackBaseSHA, defaultBranch), nil
+	base, _, err := resolveBranchBaseSHA(sctx.Ctx, sctx, branch)
+	return db.ReviewBase{Branch: branch, SHA: base}, err
+}
+
+// resolveBranchBaseSHA finds the merge base with the selected PR target so
+// each step covers the whole branch across pushes. Stop on a failed fetch.
+// A stale tracking ref can pull in changes that already landed on the target.
+func resolveBranchBaseSHA(ctx context.Context, sctx *pipeline.StepContext, baseBranch string) (base, tip string, err error) {
+	tip, err = fetchRunUpstream(ctx, sctx, func(ctx context.Context, remote string) (string, error) {
+		return git.FetchRemoteRefCommit(ctx, sctx.WorkDir, remote, "refs/heads/"+baseBranch)
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("fetch PR base branch %q to resolve branch base: %w", baseBranch, err)
+	}
+	base, err = mergeBaseWithTarget(ctx, sctx.WorkDir, baseBranch, tip)
+	return base, tip, err
+}
+
+func mergeBaseWithTarget(ctx context.Context, workDir, branch, tip string) (string, error) {
+	base, err := git.Run(ctx, workDir, "merge-base", "HEAD", tip)
+	if err != nil {
+		return "", fmt.Errorf("resolve merge base with PR base branch %q at %s: %w", branch, tip, err)
+	}
+	return base, nil
 }
 
 func resolveDefaultBranchTipSHA(ctx context.Context, workDir, upstreamURL, fallbackBaseSHA, defaultBranch string) string {
@@ -69,20 +82,13 @@ func resolveDefaultBranchTipSHA(ctx context.Context, workDir, upstreamURL, fallb
 	return sha
 }
 
-func resolveRunDefaultBranchTipSHA(ctx context.Context, sctx *pipeline.StepContext, fallbackBaseSHA, defaultBranch string) string {
-	sha, _ := resolveRunDefaultBranchTip(ctx, sctx, fallbackBaseSHA, defaultBranch)
-	return sha
-}
-
 func resolveRunDefaultBranchTip(ctx context.Context, sctx *pipeline.StepContext, fallbackBaseSHA, defaultBranch string) (string, bool) {
 	if strings.TrimSpace(defaultBranch) != "" {
-		if err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch); err != nil {
+		sha, err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch)
+		if err != nil {
 			return unresolvedDefaultBranchTip(ctx, sctx.WorkDir, fallbackBaseSHA, defaultBranch), false
 		}
-		sha, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", "origin/"+defaultBranch)
-		if err == nil && strings.TrimSpace(sha) != "" {
-			return strings.TrimSpace(sha), true
-		}
+		return sha, true
 	}
 	return resolveBaseSHA(ctx, sctx.WorkDir, fallbackBaseSHA, defaultBranch), false
 }
@@ -202,7 +208,17 @@ var fetchUpstreamTimeout = 120 * time.Second
 // ErrFetchTimeout marks a fetch that exceeded fetchUpstreamTimeout.
 var ErrFetchTimeout = errors.New("upstream fetch timed out")
 
-func fetchRunUpstreamBranch(ctx context.Context, sctx *pipeline.StepContext, branch string) error {
+func fetchRunUpstreamBranch(ctx context.Context, sctx *pipeline.StepContext, branch string) (string, error) {
+	return fetchRunUpstream(ctx, sctx, func(ctx context.Context, remote string) (string, error) {
+		ref := "refs/remotes/origin/" + branch
+		if err := git.FetchRemoteBranchToRef(ctx, sctx.WorkDir, remote, branch, ref); err != nil {
+			return "", err
+		}
+		return git.ResolveRef(ctx, sctx.WorkDir, ref)
+	})
+}
+
+func fetchRunUpstream(ctx context.Context, sctx *pipeline.StepContext, fetch func(context.Context, string) (string, error)) (string, error) {
 	// Respect a deadline the caller already set rather than extending it.
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -210,20 +226,15 @@ func fetchRunUpstreamBranch(ctx context.Context, sctx *pipeline.StepContext, bra
 		defer cancel()
 	}
 
-	err := fetchRunUpstreamBranchInner(ctx, sctx, branch)
+	remote := resolveUpstreamURL(sctx)
+	if origin, err := git.GetRemoteURL(ctx, sctx.WorkDir, "origin"); err == nil && remote == origin {
+		remote = "origin"
+	}
+	tip, err := fetch(ctx, remote)
 	if err != nil && errors.Is(context.Cause(ctx), ErrFetchTimeout) {
-		return fmt.Errorf("%w after %s: %v", ErrFetchTimeout, fetchUpstreamTimeout, err)
+		return "", fmt.Errorf("%w after %s: %v", ErrFetchTimeout, fetchUpstreamTimeout, err)
 	}
-	return err
-}
-
-func fetchRunUpstreamBranchInner(ctx context.Context, sctx *pipeline.StepContext, branch string) error {
-	upstreamURL := resolveUpstreamURL(sctx)
-	originURL, err := git.GetRemoteURL(ctx, sctx.WorkDir, "origin")
-	if err == nil && upstreamURL == originURL {
-		return git.FetchRemoteBranch(ctx, sctx.WorkDir, "origin", branch)
-	}
-	return git.FetchRemoteBranchToRef(ctx, sctx.WorkDir, upstreamURL, branch, "refs/remotes/origin/"+branch)
+	return tip, err
 }
 
 // resolvePushURL returns the URL to push to: the fork when one is configured

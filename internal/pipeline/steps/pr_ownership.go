@@ -170,7 +170,7 @@ func updateOwnedPR(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, initia
 			return err
 		}
 		latest, err := retryTransportValue(sctx, "re-read pull request", func(ctx context.Context) (scm.PRContent, error) {
-			return reader.GetPRContent(ctx, pr)
+			return readPublicationContent(ctx, reader, pr)
 		})
 		if err != nil {
 			return fmt.Errorf("re-read PR before template update: %w", err)
@@ -189,10 +189,10 @@ func updateOwnedPR(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, initia
 			// re-read: ours means landed, the pair just read means safe to repeat,
 			// anything else is unknown and stops the retry.
 			if err := retryTransport(sctx, "update pull request", func(ctx context.Context) error {
-				_, updateErr := host.UpdatePR(ctx, pr, scm.PRContent(content))
+				_, updateErr := updatePublication(ctx, host, pr, scm.PRContent(content))
 				return updateErr
 			}, func(ctx context.Context) (bool, error) {
-				now, readErr := reader.GetPRContent(ctx, pr)
+				now, readErr := readPublicationContent(ctx, reader, pr)
 				if readErr != nil {
 					return false, readErr
 				}
@@ -208,7 +208,7 @@ func updateOwnedPR(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, initia
 			}
 		}
 		verified, err := retryTransportValue(sctx, "verify pull request update", func(ctx context.Context) (scm.PRContent, error) {
-			return reader.GetPRContent(ctx, pr)
+			return readPublicationContent(ctx, reader, pr)
 		})
 		if err != nil {
 			return fmt.Errorf("verify templated PR update: %w", err)

@@ -174,7 +174,7 @@ Each `--design-context` file is a design contract the run's agents check the cha
 
 ### Other run options
 
-`--base-branch` is persisted on the run so rebase, PR, and CI honor it after resume.
+The run keeps its `--base-branch` when it resumes. See [Branch scope](/no-mistakes/reference/pipeline-steps/#branch-scope) for how this affects the changes the pipeline checks.
 Reattaching with a `--base-branch` that differs from the active run's stored target is refused rather than silently discarded; omit the flag to reattach, or abort the active run first.
 `--no-publish-intent` is likewise persisted on the run, and reattaching with it against an active run started without it is refused rather than silently discarded; omit the flag to reattach, or abort the active run first.
 Before starting a run that may omit the section (this flag set, the global `intent.publish_intent` default `false`, or a global config that cannot be read), `axi run` probes the running daemon for the capability and refuses to start anything when that daemon is too old to honor it (an older daemon would silently drop the field, never read the global default, and publish); restart the daemon with the current binary. Only a run that cannot omit (flag unset, global default `true`) may reuse an older daemon. `rerun` always probes, because it inherits omission from the selected prior run and only the daemon knows that selection.
@@ -239,7 +239,7 @@ The nonce is scoped to the repository and branch.
 The first successful receipt claim returns `created`; subsequent matching claims return `reused` for that same run, including after the gate or pipeline head advances.
 A conflicting submitted head, validation generation, intent, or [pinned Pi profile](/no-mistakes/reference/global-config/#per-run-pi-profiles) is refused.
 A different nonce creates a distinct run rather than reattaching to a same-head run; both post-receive creation and the up-to-date-push fallback follow this contract.
-The up-to-date-push fallback preserves the latest same-head run's PR URL unless its recorded PR state is closed or merged, including when an explicit `--base-branch` retargets that PR.
+The up-to-date-push fallback preserves the latest same-head run's PR URL unless its recorded PR state is closed or merged. The usual [PR target checks](/no-mistakes/reference/pipeline-steps/#pr) apply.
 An explicit `--base-branch` is persisted on creation and must match the stored per-run base on replay; omitting it on replay preserves the stored base.
 A replay that adds `--no-publish-intent` against a run bound to publish the section is refused for the same reason; the stored omit decision folds in the global [`intent.publish_intent`](/no-mistakes/reference/global-config/#intent) default at creation, so a replay without the flag still matches a run whose row omits publication.
 Explicit `--model`/`--effort` must match a stored pin the same way; omitting both preserves it.
@@ -525,6 +525,10 @@ for example while the daemon was down - and only from a clean worktree whose
 HEAD is exactly the gate head.
 Dirty worktrees and callers without clean-head evidence, including TUI reruns,
 retain the existing selection behavior.
+
+The rerun inherits the selected run's PR URL unless its recorded state is closed or merged.
+If publication stopped because the target differed, [rerun against the PR's live target](/no-mistakes/reference/pipeline-steps/#pr).
+
 If the selected prior run has explicit intent, rerun inherits it exactly by default;
 otherwise it performs fresh intent inference. `--intent` supplies a new canonical
 explicit intent in either case. Inherited intent keeps distinct rerun provenance;
@@ -540,6 +544,7 @@ use rerun to bypass a gate.
 | Flag | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `--intent` | `string` | (none) | Explicit intent overriding inherited intent or fresh inference |
+| `--base-branch` | `string` | Prior run's override, if any | Select the [base branch](/no-mistakes/reference/pipeline-steps/#branch-scope) for this rerun |
 | `--no-publish-intent` | `bool` | `false` | Keep the generated `## Intent` section out of the PR body for this rerun (adds to the inherited decision; tighten-only) |
 | `--model` | `string` | (none) | Pi provider/model ID for an immutable [per-run profile](/no-mistakes/reference/global-config/#per-run-pi-profiles) |
 | `--effort` | `string` | (none) | Pi reasoning effort for that profile; omitted fields inherit `agent_config.pi` |

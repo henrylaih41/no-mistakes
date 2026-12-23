@@ -11,15 +11,15 @@ import (
 func TestPRRawContentAndBodyOnlyUpdate(t *testing.T) {
 	t.Parallel()
 	for _, body := range []string{"", "# Human\n\n😀 café\nCloses owner/repo#7\n"} {
-		raw, _ := json.Marshal(map[string]any{"number": 7, "title": "WIP: Human title", "body": body})
+		raw, _ := json.Marshal(map[string]any{"number": 7, "title": "WIP: Human title", "body": body, "base": map[string]string{"ref": "integration"}})
 		h := New(giteaTestCmdFactory(map[string]giteaTestResponse{
 			"tea api --login work /repos/owner/repo/pulls/7":                                           {stdout: string(raw)},
 			strings.TrimSpace("tea pulls edit 7 --repo owner/repo --login work --description " + body): {stdout: "updated"},
 		}), nil, "gitea.example.com", "work", "owner/repo")
-		pr := &scm.PR{Number: "7"}
+		pr := &scm.PR{Number: "7", BaseBranch: "main"}
 		got, err := h.GetPRContent(context.Background(), pr)
-		if err != nil || got.Body != body || got.Title != "WIP: Human title" {
-			t.Fatalf("content=%+v err=%v", got, err)
+		if err != nil || got.Body != body || got.Title != "WIP: Human title" || pr.BaseBranch != "integration" {
+			t.Fatalf("content=%+v base=%q err=%v", got, pr.BaseBranch, err)
 		}
 		if _, err := h.UpdatePR(context.Background(), pr, scm.PRContent{Body: body}); err != nil {
 			t.Fatal(err)
@@ -47,5 +47,16 @@ func TestPRRawContentKeepsTheFailureText(t *testing.T) {
 	_, err := h.GetPRContent(context.Background(), &scm.PR{Number: "7"})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
 		t.Fatalf("error = %v, want the tea stderr", err)
+	}
+}
+
+func TestPRRawContentReportsClosedState(t *testing.T) {
+	t.Parallel()
+	h := New(giteaTestCmdFactory(map[string]giteaTestResponse{
+		"tea api --login work /repos/owner/repo/pulls/7": {stdout: `{"number":7,"state":"closed","title":"Human","body":"body"}`},
+	}), nil, "gitea.example.com", "work", "owner/repo")
+	pr := &scm.PR{Number: "7"}
+	if content, err := h.GetPRContent(context.Background(), pr); err != nil || content.Body != "body" || pr.State != scm.PRStateClosed {
+		t.Fatalf("content = %+v, state = %q, err = %v", content, pr.State, err)
 	}
 }

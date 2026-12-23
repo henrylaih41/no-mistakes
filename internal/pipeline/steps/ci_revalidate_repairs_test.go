@@ -70,7 +70,7 @@ func newCIRepairFixture(t *testing.T, revalidate bool, agentAction func(workDir 
 		// attestHeadBeforePush discovers the PR via FindPR before every publish
 		// (Push and a CI repair alike), so the fixture's fake gh must be able to
 		// resolve the same PR the fixture's own persisted PRURL names.
-		`FAKE_CLI_PR_LIST_JSON=[{"number":42,"url":"https://github.com/test/repo/pull/42","baseRefName":"main"}]`,
+		featurePRList,
 	)
 	sctx.Run.PRURL = &prURL
 	sctx.Run.Branch = "refs/heads/feature"
@@ -86,10 +86,7 @@ func newCIRepairFixture(t *testing.T, revalidate bool, agentAction func(workDir 
 
 	// The CI step only ever runs after Push succeeded, so a run always reaches
 	// it with a durable review approval and a recorded push binding.
-	if err := sctx.DB.UpdateRunReviewApprovedHeadSHA(sctx.Run.ID, headSHA); err != nil {
-		t.Fatal(err)
-	}
-	sctx.Run.ReviewApprovedHeadSHA = &headSHA
+	recordReviewApproval(t, sctx, headSHA)
 	if err := sctx.DB.UpdateRunPushBinding(sctx.Run.ID, db.PushBinding{
 		HeadSHA: headSHA, TargetKind: "upstream",
 		TargetFingerprint: branchsync.TargetFingerprint(upstream), Ref: "refs/heads/feature",

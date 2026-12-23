@@ -1079,9 +1079,8 @@ func receiptForRun(run *db.Run, created bool) (ipc.LaunchReceipt, error) {
 // normally the gate branch, or the latest terminal run's verified unpublished
 // head while custody remains outstanding. An explicit intent overrides the
 // selected run. Otherwise an authoritative intent is inherited byte-for-byte;
-// runs without one infer intent afresh. The selected run's PR URL is inherited
-// when that PR is not already merged or closed, so a later --base-branch
-// retarget can prove it is moving the same still-open review object.
+// runs without one infer intent afresh. The rerun inherits the selected run's
+// PR URL unless the recorded PR state is merged or closed.
 // A supplied clean caller head must match the selected head before any run
 // starts or is superseded. It never changes head selection.
 func (m *RunManager) HandleRerun(ctx context.Context, repoID, branch, previousRunID string, skipSteps []types.StepName, intent, prBaseBranch string, omitIntent bool, callerHeadSHA string, bootstrapFirstRun bool, planID string, designContextPaths []string, profiles ...*agentcfg.PiProfile) (string, error) {

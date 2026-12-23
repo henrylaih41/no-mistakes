@@ -24,19 +24,28 @@ func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, err
 			Number int     `json:"number"`
 			Title  string  `json:"title"`
 			Body   *string `json:"body"`
+			State  string  `json:"state"`
+			Merged bool    `json:"merged"`
+			Base   struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
 		} `json:"data"`
 	}
 	endpoint := "repos/" + h.repository + "/pulls/" + number
 	if err := h.runJSON(ctx, "api", []string{"GET", endpoint}, &response); err != nil {
 		return scm.PRContent{}, err
 	}
-	if response.Status != 200 || response.Data == nil || strings.TrimSpace(response.Data.Title) == "" || response.Data.Body == nil {
-		return scm.PRContent{}, fmt.Errorf("forgejo-axi api: incomplete raw pull content (requires raw api support)")
+	if response.Status == 200 && response.Data != nil {
+		if err := h.validateOutputPRNumber(number, response.Data.Number); err != nil {
+			return scm.PRContent{}, err
+		}
+		pr.State = scm.PullState(response.Data.State, response.Data.Merged)
+		if strings.TrimSpace(response.Data.Title) != "" && response.Data.Body != nil {
+			pr.ObserveBaseBranch(response.Data.Base.Ref)
+			return scm.PRContent{Title: response.Data.Title, Body: *response.Data.Body}, nil
+		}
 	}
-	if err := h.validateOutputPRNumber(number, response.Data.Number); err != nil {
-		return scm.PRContent{}, err
-	}
-	return scm.PRContent{Title: response.Data.Title, Body: *response.Data.Body}, nil
+	return scm.PRContent{}, fmt.Errorf("forgejo-axi api: incomplete raw pull content (requires raw api support)")
 }
 
 var _ scm.PRContentReader = (*Host)(nil)

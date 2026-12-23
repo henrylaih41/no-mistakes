@@ -169,6 +169,8 @@ func fakeGHHandler(args []string) {
 		os.Exit(0)
 	}
 	if len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
+		const localPR = `[{"number":%d,"url":%q,"baseRefName":%q,"headRefName":%q,"isCrossRepository":false}]` + "\n"
+		head, _ := fakeCLIFlagValue(args, "--head")
 		if hasPRListJSON {
 			fmt.Print(prListJSON)
 			os.Exit(0)
@@ -177,7 +179,7 @@ func fakeGHHandler(args []string) {
 		if created := os.Getenv("FAKE_CLI_PR_CREATED_FILE"); created != "" {
 			if data, err := os.ReadFile(created); err == nil {
 				url := strings.TrimSpace(string(data))
-				fmt.Printf("[{\"number\":%d,\"url\":%q,\"baseRefName\":%q}]\n", extractTrailingNumber(url), url, prBase)
+				fmt.Printf(localPR, extractTrailingNumber(url), url, prBase, head)
 				os.Exit(0)
 			}
 		}
@@ -193,16 +195,12 @@ func fakeGHHandler(args []string) {
 			os.Exit(0)
 		}
 		number := extractTrailingNumber(prURL)
-		fmt.Printf("[{\"number\":%d,\"url\":%q,\"baseRefName\":%q}]\n", number, prURL, prBase)
+		fmt.Printf(localPR, number, prURL, prBase, head)
 		os.Exit(0)
 	}
 	if len(args) >= 2 && args[0] == "pr" && args[1] == "view" {
 		if strings.Contains(strings.Join(args, " "), "--json state") {
-			state := os.Getenv("FAKE_CLI_PR_STATE")
-			if state == "" {
-				state = "OPEN"
-			}
-			fmt.Println(state)
+			fmt.Println(fakeGHPRState())
 			os.Exit(0)
 		}
 		if prURL != "" {
@@ -626,7 +624,34 @@ func fakeCIGHReconcileHandler(args []string) {
 	os.Exit(1)
 }
 
+func fakeGHPRState() string {
+	if state := os.Getenv("FAKE_CLI_PR_STATE"); state != "" {
+		return state
+	}
+	return "OPEN"
+}
+
 func fakeGHHandlePRContentCommands(args []string, joined string) {
+	if strings.Contains(joined, "pr view") && strings.Contains(joined, "--json state,headRefName,") {
+		if stateErr := os.Getenv("FAKE_CLI_STATE_ERR"); stateErr != "" {
+			fmt.Fprintln(os.Stderr, stateErr)
+			os.Exit(1)
+		}
+		if raw, ok := os.LookupEnv("FAKE_CLI_PR_STATE_JSON"); ok {
+			fmt.Println(raw)
+			os.Exit(0)
+		}
+		state, ok := os.LookupEnv("FAKE_CLI_STATE")
+		if !ok {
+			state = fakeGHPRState()
+		}
+		fmt.Printf("{\"state\":%q,\"headRefName\":\"feature\",\"isCrossRepository\":false}\n", state)
+		os.Exit(0)
+	}
+	if strings.Contains(joined, "pr view") && strings.Contains(joined, "--json baseRefName") {
+		fmt.Println(os.Getenv("FAKE_CLI_PR_BASE"))
+		os.Exit(0)
+	}
 	if strings.Contains(joined, "pr view") && strings.Contains(joined, "--json title,body") {
 		// FAKE_CLI_PR_CONTENT_FAIL_FIRST=n fails the first n content reads with
 		// FAKE_CLI_PR_CONTENT_ERR.
@@ -655,7 +680,11 @@ func fakeGHHandlePRContentCommands(args []string, joined string) {
 			}
 			body = string(data)
 		}
-		payload, err := json.Marshal(map[string]string{"title": title, "body": body})
+		base := os.Getenv("FAKE_CLI_PR_BASE")
+		if data, err := os.ReadFile(os.Getenv("FAKE_CLI_PR_BASE_FILE")); err == nil {
+			base = string(data)
+		}
+		payload, err := json.Marshal(map[string]string{"title": title, "body": body, "baseRefName": base})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

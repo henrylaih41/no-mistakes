@@ -90,9 +90,7 @@ func TestCIStep_CommitAndPush_DoesNotClobberUnseenUpstreamCommit(t *testing.T) {
 			sctx.Config.CI.RevalidateRepairs = tc.revalidateRepairs
 			// Review approved H1, so the publication path's review-continuity
 			// guard passes and the force-push lease is the check under test.
-			if err := sctx.DB.UpdateRunReviewApprovedHeadSHA(sctx.Run.ID, headSHA); err != nil {
-				t.Fatal(err)
-			}
+			recordReviewApproval(t, sctx, headSHA)
 
 			step := &CIStep{}
 			repair, err := step.commitAndPush(sctx)

@@ -153,7 +153,9 @@ func TestFindPRMatchesByHeadBranch(t *testing.T) {
 	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
 		"tea pulls list --repo owner/repo --login work --fields index,title,state,url,head,base --output json": {
 			stdout: `[{"index":"3","title":"other","state":"open","url":"https://gitea.example.com/owner/repo/pulls/3","head":"other-branch","base":"main"},` +
-				`{"index":"7","title":"mine","state":"open","url":"https://gitea.example.com/owner/repo/pulls/7","head":"feature/x","base":"main"}]`,
+				`{"index":"7","title":"mine","state":"open","url":"https://gitea.example.com/owner/repo/pulls/7","head":"feature/x","base":"main"},` +
+				`{"index":"8","state":"closed","head":"feature/x","base":"main"},` +
+				`{"index":"9","state":"open","head":"feature/x","base":"release"}]`,
 		},
 	}), nil, "gitea.example.com", "work", "owner/repo")
 
@@ -169,6 +171,13 @@ func TestFindPRMatchesByHeadBranch(t *testing.T) {
 	}
 	if pr.BaseBranch != "main" {
 		t.Fatalf("FindPR() BaseBranch = %q, want main", pr.BaseBranch)
+	}
+	if pr.HasOtherOpen {
+		t.Fatal("counted closed or unrelated PR as a second match")
+	}
+	pr, err = host.FindPR(context.Background(), "feature/x", "")
+	if err != nil || pr == nil || pr.Number != "7" || !pr.HasOtherOpen {
+		t.Fatalf("branch-only listing = %+v, err = %v", pr, err)
 	}
 }
 
@@ -377,43 +386,6 @@ func TestUpdatePRFallsBackToNumberFromURL(t *testing.T) {
 	}
 }
 
-func TestSetPRBaseBranchPatchesPullViaTeaAPI(t *testing.T) {
-	t.Parallel()
-
-	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
-		"tea api --login work --method PATCH --field base=epic/feature /repos/owner/repo/pulls/7": {
-			stdout: `{"index":7,"base":{"ref":"epic/feature"}}`,
-		},
-	}), nil, "gitea.example.com", "work", "owner/repo")
-
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{Number: "7"}, "epic/feature"); err != nil {
-		t.Fatalf("SetPRBaseBranch() error = %v", err)
-	}
-}
-
-func TestSetPRBaseBranchFallsBackToNumberFromURL(t *testing.T) {
-	t.Parallel()
-
-	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
-		"tea api --login work --method PATCH --field base=epic/feature /repos/owner/repo/pulls/7": {
-			stdout: `{"index":7}`,
-		},
-	}), nil, "gitea.example.com", "work", "owner/repo")
-
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{URL: "https://gitea.example.com/owner/repo/pulls/7"}, "epic/feature"); err != nil {
-		t.Fatalf("SetPRBaseBranch() error = %v", err)
-	}
-}
-
-func TestSetPRBaseBranchFailsClosedWithoutIdentity(t *testing.T) {
-	t.Parallel()
-
-	host := New(giteaTestCmdFactory(nil), nil, "gitea.example.com", "work", "owner/repo")
-	if err := host.SetPRBaseBranch(context.Background(), &scm.PR{}, "epic/feature"); err == nil {
-		t.Fatal("SetPRBaseBranch() with no PR identity: expected error, got nil")
-	}
-}
-
 func TestGetPRStateReportsMergedBeforeClosed(t *testing.T) {
 	t.Parallel()
 
@@ -457,13 +429,17 @@ func TestGetPRStateReportsOpen(t *testing.T) {
 
 	host := New(giteaTestCmdFactory(map[string]giteaTestResponse{
 		"tea pulls 7 --repo owner/repo --login work --output json": {
-			stdout: `{"index":7,"state":"open","hasMerged":false}`,
+			stdout: `{"index":7,"state":"open","hasMerged":false,"base":"integration"}`,
 		},
 	}), nil, "gitea.example.com", "work", "owner/repo")
 
-	state, err := host.GetPRState(context.Background(), &scm.PR{Number: "7"})
+	pr := &scm.PR{Number: "7", BaseBranch: "main"}
+	state, err := host.GetPRState(context.Background(), pr)
 	if err != nil {
 		t.Fatalf("GetPRState() error = %v", err)
+	}
+	if pr.BaseBranch != "integration" {
+		t.Fatalf("base = %q, want integration", pr.BaseBranch)
 	}
 	if state != scm.PRStateOpen {
 		t.Fatalf("GetPRState() = %q, want %q", state, scm.PRStateOpen)

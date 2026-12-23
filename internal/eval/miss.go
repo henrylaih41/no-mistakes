@@ -164,10 +164,9 @@ func lastGreenReviewRound(database *db.DB, runID string) (*db.StepRound, error) 
 	}
 	var last *db.StepRound
 	for _, round := range rounds {
-		if round.FindingsJSON == nil || strings.TrimSpace(*round.FindingsJSON) == "" {
-			continue
+		if completedReviewHead(round) != "" {
+			last = round
 		}
-		last = round
 	}
 	if last == nil {
 		return nil, fmt.Errorf("%w: no completed review pass with findings", ErrReviewDidNotPassGreen)

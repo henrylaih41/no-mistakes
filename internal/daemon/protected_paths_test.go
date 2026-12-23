@@ -256,6 +256,16 @@ func assertProtectedWorktreePreserved(t *testing.T, workDir, head string) {
 	}
 }
 
+type protectedPathReviewStep struct{}
+
+func (protectedPathReviewStep) Name() types.StepName { return types.StepReview }
+func (protectedPathReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
+	return &pipeline.StepOutcome{
+		ReviewApprovedHeadSHA: sctx.Run.HeadSHA,
+		ReviewBase:            db.ReviewBase{Branch: sctx.Repo.DefaultBranch, SHA: sctx.Config.TrustedConfigSHA},
+	}, nil
+}
+
 func (s *protectedPathPushRetryStep) Name() types.StepName { return types.StepPush }
 func (s *protectedPathPushRetryStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
 	if len(sctx.Config.ProtectedPaths) != 1 || sctx.Config.ProtectedPaths[0] != "*.txt" {
@@ -263,9 +273,6 @@ func (s *protectedPathPushRetryStep) Execute(sctx *pipeline.StepContext) (*pipel
 	}
 	if !s.edited {
 		s.edited = true
-		if err := sctx.DB.UpdateRunReviewApprovedHeadSHA(sctx.Run.ID, sctx.Run.HeadSHA); err != nil {
-			return nil, err
-		}
 		return (protectedPathCommitStep{step: &steps.PushStep{}}).Execute(sctx)
 	}
 	return (&steps.PushStep{}).Execute(sctx)
@@ -276,7 +283,7 @@ func TestProtectedPathPushApprovalCannotSkipPublicationOrDiscardEdits(t *testing
 	// leaves the machine (see writeMockGHNoPR).
 	t.Setenv("PATH", writeMockGHNoPR(t, t.TempDir())+string(os.PathListSeparator)+os.Getenv("PATH"))
 	p, database := startTestDaemonWithSteps(t, func() []pipeline.Step {
-		return []pipeline.Step{&protectedPathPushRetryStep{}}
+		return []pipeline.Step{protectedPathReviewStep{}, &protectedPathPushRetryStep{}}
 	})
 	repo, headSHA := setupTestGitRepo(t, p, database, "protected-publication")
 	// Exercise the manager's real trusted-config fetch: the pushed branch tries

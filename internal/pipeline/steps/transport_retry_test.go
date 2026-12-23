@@ -457,19 +457,25 @@ func TestPRStep_RetriesAHostProbeThatGotA503(t *testing.T) {
 
 func TestPRStep_ACreateThatLandedBeforeTheErrorOpensNoSecondPR(t *testing.T) {
 	fastTransportRetry(t, time.Minute)
-	err, ghLog, url := prRetryStep(t, map[string]string{
-		"FAKE_CLI_PR_CREATE_FAIL_FIRST": "1",
-		"FAKE_CLI_PR_CREATE_LANDS":      "1",
-		"FAKE_CLI_PR_CREATE_ERR":        "HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := countLines(ghLog, "pr create"); got != 1 {
-		t.Errorf("creates = %d, want 1 (the PR already existed after the 504)", got)
-	}
-	if url != "https://github.com/test/repo/pull/99" {
-		t.Errorf("PR URL = %q, want the PR the failed create opened", url)
+	for _, target := range []string{"main", "integration"} {
+		t.Run(target, func(t *testing.T) {
+			err, ghLog, url := prRetryStep(t, map[string]string{
+				"FAKE_CLI_PR_CREATE_FAIL_FIRST": "1",
+				"FAKE_CLI_PR_CREATE_LANDS":      "1",
+				"FAKE_CLI_PR_CREATE_ERR":        "HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)",
+				"FAKE_CLI_PR_BASE":              target,
+			})
+			if got := countLines(ghLog, "pr create"); got != 1 {
+				t.Errorf("creates = %d, want 1 (the PR already existed after the 504)", got)
+			}
+			if target == "integration" {
+				if err == nil || !strings.Contains(err.Error(), "rerun --base-branch 'integration'") || url != "" {
+					t.Fatalf("mismatched PR recorded after timeout: url = %q, err = %v", url, err)
+				}
+			} else if err != nil || url != "https://github.com/test/repo/pull/99" {
+				t.Fatalf("PR recovered after timeout: url = %q, err = %v", url, err)
+			}
+		})
 	}
 }
 
@@ -532,8 +538,8 @@ func TestPRStep_RetriesAnExistingPRContentReadThatGotA504(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(ghLog, "--json title,body"); got != 2 {
-		t.Errorf("content reads = %d, want 2 (one 504, one success)", got)
+	if got := strings.Count(ghLog, "--json title,body"); got != 3 {
+		t.Errorf("content reads = %d, want 3 (one 504, one success, one pre-edit target check)", got)
 	}
 	if got := countLines(ghLog, "pr edit"); got != 1 {
 		t.Errorf("updates = %d, want 1", got)

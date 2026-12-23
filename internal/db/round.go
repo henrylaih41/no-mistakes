@@ -1,8 +1,11 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
+
+	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 const (
@@ -32,6 +35,11 @@ const (
 // decision was recorded" rather than "nothing was selected".
 const DeclinedSelectionJSON = "[]"
 
+type ReviewBase struct {
+	Branch string
+	SHA    string
+}
+
 // StepRound represents one execution round within a pipeline step.
 type StepRound struct {
 	ID           string
@@ -43,6 +51,7 @@ type StepRound struct {
 	Trigger          string
 	FindingsJSON     *string // nullable - findings produced by this round
 	ReviewedHeadSHA  *string // non-authoritative commit candidate captured by a review round
+	ReviewBase       ReviewBase
 	StartingHeadSHA  *string
 	TrustedConfigSHA *string
 	GlobalConfigYAML []byte
@@ -177,7 +186,10 @@ func (d *DB) InsertStepRound(stepResultID string, round int, trigger string, fin
 }
 
 func (d *DB) InsertStepRoundWithRepair(stepResultID string, round int, trigger string, findingsJSON *string, fixSummary *string, repairPublished bool, durationMS int64) (*StepRound, error) {
-	return d.insertStepRound(stepResultID, round, trigger, findingsJSON, fixSummary, nil, nil, nil, nil, nil, repairPublished, durationMS)
+	return d.InsertRound(StepRound{
+		StepResultID: stepResultID, Round: round, Trigger: trigger, FindingsJSON: findingsJSON,
+		FixSummary: fixSummary, RepairPublished: repairPublished, DurationMS: durationMS,
+	})
 }
 
 // InsertReviewStepRound persists a review round's examined commit as a
@@ -198,34 +210,38 @@ func (d *DB) InsertReviewStepRoundWithProvenance(stepResultID string, round int,
 	if trustedConfigSHA != "" {
 		trusted = &trustedConfigSHA
 	}
-	return d.insertStepRound(stepResultID, round, trigger, findingsJSON, fixSummary, reviewed, starting, trusted, globalConfigYAML, repoConfigYAML, false, durationMS)
+	return d.InsertRound(StepRound{
+		StepResultID: stepResultID, Round: round, Trigger: trigger, FindingsJSON: findingsJSON,
+		ReviewedHeadSHA: reviewed, StartingHeadSHA: starting, TrustedConfigSHA: trusted,
+		GlobalConfigYAML: globalConfigYAML, RepoConfigYAML: repoConfigYAML, FixSummary: fixSummary, DurationMS: durationMS,
+	})
 }
 
-func (d *DB) insertStepRound(stepResultID string, round int, trigger string, findingsJSON *string, fixSummary, reviewedHeadSHA, startingHeadSHA, trustedConfigSHA *string, globalConfigYAML, repoConfigYAML []byte, repairPublished bool, durationMS int64) (*StepRound, error) {
-	r := &StepRound{
-		ID:               newID(),
-		StepResultID:     stepResultID,
-		Round:            round,
-		Trigger:          trigger,
-		FindingsJSON:     findingsJSON,
-		ReviewedHeadSHA:  reviewedHeadSHA,
-		StartingHeadSHA:  startingHeadSHA,
-		TrustedConfigSHA: trustedConfigSHA,
-		GlobalConfigYAML: append([]byte(nil), globalConfigYAML...),
-		RepoConfigYAML:   append([]byte(nil), repoConfigYAML...),
-		FixSummary:       fixSummary,
-		RepairPublished:  repairPublished,
-		DurationMS:       durationMS,
-		CreatedAt:        now(),
-	}
+func (d *DB) InsertRound(r StepRound) (*StepRound, error) {
+	r.ID = newID()
+	r.CreatedAt = now()
+	r.GlobalConfigYAML = append([]byte(nil), r.GlobalConfigYAML...)
+	r.RepoConfigYAML = append([]byte(nil), r.RepoConfigYAML...)
 	_, err := d.sql.Exec(
-		`INSERT INTO step_rounds (id, step_result_id, round, trigger_type, findings_json, reviewed_head_sha, starting_head_sha, trusted_config_sha, global_config_yaml, repo_config_yaml, user_findings_json, selected_finding_ids, selection_source, fix_summary, repair_published, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.StepResultID, r.Round, r.Trigger, r.FindingsJSON, r.ReviewedHeadSHA, r.StartingHeadSHA, r.TrustedConfigSHA, r.GlobalConfigYAML, r.RepoConfigYAML, r.UserFindingsJSON, r.SelectedFindingIDs, r.SelectionSource, r.FixSummary, r.RepairPublished, r.DurationMS, r.CreatedAt,
+		`INSERT INTO step_rounds (id, step_result_id, round, trigger_type, findings_json, reviewed_head_sha, review_base_branch, review_base_sha, starting_head_sha, trusted_config_sha, global_config_yaml, repo_config_yaml, user_findings_json, selected_finding_ids, selection_source, fix_override_reason, fix_summary, repair_published, duration_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.StepResultID, r.Round, r.Trigger, r.FindingsJSON, r.ReviewedHeadSHA, r.ReviewBase.Branch, r.ReviewBase.SHA, r.StartingHeadSHA, r.TrustedConfigSHA, r.GlobalConfigYAML, r.RepoConfigYAML, r.UserFindingsJSON, r.SelectedFindingIDs, r.SelectionSource, r.FixOverrideReason, r.FixSummary, r.RepairPublished, r.DurationMS, r.CreatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert step round: %w", err)
 	}
-	return r, nil
+	return &r, nil
+}
+
+func (d *DB) ApprovedReviewBaseBranch(runID string) (branch string, approved bool, err error) {
+	err = d.sql.QueryRow(`SELECT COALESCE(sr.review_base_branch, '') FROM runs r
+		LEFT JOIN step_results s ON s.run_id = r.id AND s.step_name = ?
+		LEFT JOIN step_rounds sr ON sr.step_result_id = s.id AND sr.reviewed_head_sha = r.review_approved_head_sha
+		WHERE r.id = ? AND r.review_approved_head_sha <> ''
+		ORDER BY sr.round DESC LIMIT 1`, types.StepReview, runID).Scan(&branch)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	return branch, err == nil, err
 }
 
 // SetStepRoundSelection records which findings were selected for fix AFTER the
@@ -311,7 +327,7 @@ func (d *DB) SetStepRoundUserFindings(id string, userFindingsJSON *string) error
 // GetRoundsByStep returns all rounds for a step result, ordered by round number.
 func (d *DB) GetRoundsByStep(stepResultID string) ([]*StepRound, error) {
 	rows, err := d.sql.Query(
-		`SELECT id, step_result_id, round, trigger_type, findings_json, reviewed_head_sha, starting_head_sha, trusted_config_sha, global_config_yaml, repo_config_yaml, user_findings_json, selected_finding_ids, selection_source, fix_override_reason, fix_summary, repair_published, duration_ms, created_at FROM step_rounds WHERE step_result_id = ? ORDER BY round`,
+		`SELECT id, step_result_id, round, trigger_type, findings_json, reviewed_head_sha, review_base_branch, review_base_sha, starting_head_sha, trusted_config_sha, global_config_yaml, repo_config_yaml, user_findings_json, selected_finding_ids, selection_source, fix_override_reason, fix_summary, repair_published, duration_ms, created_at FROM step_rounds WHERE step_result_id = ? ORDER BY round`,
 		stepResultID,
 	)
 	if err != nil {
@@ -321,7 +337,7 @@ func (d *DB) GetRoundsByStep(stepResultID string) ([]*StepRound, error) {
 	var rounds []*StepRound
 	for rows.Next() {
 		r := &StepRound{}
-		if err := rows.Scan(&r.ID, &r.StepResultID, &r.Round, &r.Trigger, &r.FindingsJSON, &r.ReviewedHeadSHA, &r.StartingHeadSHA, &r.TrustedConfigSHA, &r.GlobalConfigYAML, &r.RepoConfigYAML, &r.UserFindingsJSON, &r.SelectedFindingIDs, &r.SelectionSource, &r.FixOverrideReason, &r.FixSummary, &r.RepairPublished, &r.DurationMS, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.StepResultID, &r.Round, &r.Trigger, &r.FindingsJSON, &r.ReviewedHeadSHA, &r.ReviewBase.Branch, &r.ReviewBase.SHA, &r.StartingHeadSHA, &r.TrustedConfigSHA, &r.GlobalConfigYAML, &r.RepoConfigYAML, &r.UserFindingsJSON, &r.SelectedFindingIDs, &r.SelectionSource, &r.FixOverrideReason, &r.FixSummary, &r.RepairPublished, &r.DurationMS, &r.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan step round: %w", err)
 		}
 		rounds = append(rounds, r)

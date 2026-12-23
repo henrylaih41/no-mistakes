@@ -181,7 +181,7 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 	if response.PullRequest.Head != branch || (base != "" && response.PullRequest.Base != base) {
 		return nil, fmt.Errorf("Forgejo PR branch identity mismatch: got %q -> %q, expected %q -> %q", response.PullRequest.Head, response.PullRequest.Base, branch, base)
 	}
-	return pr, nil
+	return scm.SelectOpenPR(nil, pr), nil
 }
 
 func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PRContent) (*scm.PR, error) {
@@ -241,22 +241,15 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if err := h.runJSON(ctx, "pr view", []string{"--repo", h.repository, number}, &response); err != nil {
 		return "", err
 	}
-	if _, err := h.normalizePull(response.PullRequest); err != nil {
+	live, err := h.normalizePull(response.PullRequest)
+	if err != nil {
 		return "", err
 	}
 	if err := h.validateOutputPRNumber(number, response.PullRequest.Number); err != nil {
 		return "", err
 	}
-	switch {
-	case response.PullRequest.Merged:
-		return scm.PRStateMerged, nil
-	case response.PullRequest.State == "open":
-		return scm.PRStateOpen, nil
-	case response.PullRequest.State == "closed":
-		return scm.PRStateClosed, nil
-	default:
-		return "", fmt.Errorf("forgejo-axi returned unknown PR state %q", response.PullRequest.State)
-	}
+	pr.ObserveBaseBranch(live.BaseBranch)
+	return live.State, nil
 }
 
 func (h *Host) GetChecks(ctx context.Context, pr *scm.PR) ([]scm.Check, error) {
@@ -595,7 +588,10 @@ func (h *Host) normalizePull(pull pullRequest) (*scm.PR, error) {
 	if pull.State != "open" && pull.State != "closed" {
 		return nil, fmt.Errorf("forgejo-axi returned unknown PR state %q", pull.State)
 	}
-	return &scm.PR{Number: strconv.Itoa(pull.Number), URL: pull.URL, HeadSHA: pull.HeadSHA}, nil
+	return &scm.PR{
+		Number: strconv.Itoa(pull.Number), URL: pull.URL, HeadSHA: pull.HeadSHA,
+		BaseBranch: pull.Base, State: scm.PullState(pull.State, pull.Merged),
+	}, nil
 }
 
 func (h *Host) normalizeChecks(result checksResult) ([]scm.Check, error) {

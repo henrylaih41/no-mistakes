@@ -7,13 +7,17 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 func TestExecutor_RecordsCompletedReviewApprovedHead(t *testing.T) {
 	database, p, run, repo := setupTest(t)
 	const reviewedHead = "1111111111111111111111111111111111111111"
-	step := &mockStep{name: types.StepReview, outcome: &StepOutcome{ReviewApprovedHeadSHA: reviewedHead}}
+	step := &mockStep{name: types.StepReview, outcome: &StepOutcome{
+		ReviewApprovedHeadSHA: reviewedHead,
+		ReviewBase:            db.ReviewBase{Branch: "integration", SHA: run.BaseSHA},
+	}}
 	exec := NewExecutor(database, p, &config.Config{}, nil, []Step{step}, nil)
 
 	if err := exec.Execute(context.Background(), run, repo, t.TempDir()); err != nil {
@@ -25,6 +29,9 @@ func TestExecutor_RecordsCompletedReviewApprovedHead(t *testing.T) {
 	}
 	if got.ReviewApprovedHeadSHA == nil || *got.ReviewApprovedHeadSHA != reviewedHead {
 		t.Fatalf("review-approved head = %#v, want %s", got.ReviewApprovedHeadSHA, reviewedHead)
+	}
+	if branch, approved, err := database.ApprovedReviewBaseBranch(run.ID); err != nil || !approved || branch != "integration" {
+		t.Fatalf("approved review branch without eval capture = %q, %v", branch, err)
 	}
 }
 

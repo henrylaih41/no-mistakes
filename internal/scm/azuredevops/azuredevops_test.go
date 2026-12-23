@@ -67,7 +67,8 @@ func TestFindPRReturnsBrowsableURL(t *testing.T) {
 
 	h := newTestHost(map[string]azdoTestResponse{
 		"az repos pr list --source-branch feature --status active --target-branch main --organization " + testOrg + " --project " + testProject + " --repository " + testRepo + " --output json": {
-			stdout: `[{"pullRequestId":42,"status":"active","repository":{"webUrl":"https://dev.azure.com/myorg/myproject/_git/myrepo"}}]` + "\n",
+			stdout: `[{"pullRequestId":42,"status":"active","repository":{"webUrl":"https://dev.azure.com/myorg/myproject/_git/myrepo"}},
+				{"pullRequestId":99,"status":"active","repository":{"name":"myrepo","project":{"name":"myproject"}}}]` + "\n",
 		},
 	})
 
@@ -83,6 +84,9 @@ func TestFindPRReturnsBrowsableURL(t *testing.T) {
 	}
 	if pr.URL != "https://dev.azure.com/myorg/myproject/_git/myrepo/pullrequest/42" {
 		t.Fatalf("FindPR() URL = %q, want browsable pullrequest URL", pr.URL)
+	}
+	if !pr.HasOtherOpen {
+		t.Fatal("missing second active PR")
 	}
 }
 
@@ -588,15 +592,16 @@ func TestGetPRState(t *testing.T) {
 		t.Run(tc.raw, func(t *testing.T) {
 			h := newTestHost(map[string]azdoTestResponse{
 				"az repos pr show --id 42 --organization " + testOrg + " --output json": {
-					stdout: fmt.Sprintf(`{"pullRequestId":42,"status":%q}`, tc.raw) + "\n",
+					stdout: fmt.Sprintf(`{"pullRequestId":42,"status":%q,"targetRefName":"refs/heads/integration"}`, tc.raw) + "\n",
 				},
 			})
-			state, err := h.GetPRState(context.Background(), &scm.PR{Number: "42"})
+			pr := &scm.PR{Number: "42", BaseBranch: "main"}
+			state, err := h.GetPRState(context.Background(), pr)
 			if err != nil {
 				t.Fatalf("GetPRState() error = %v", err)
 			}
-			if state != tc.want {
-				t.Fatalf("GetPRState(%q) = %q, want %q", tc.raw, state, tc.want)
+			if state != tc.want || pr.BaseBranch != "integration" {
+				t.Fatalf("GetPRState(%q) = %q, want %q, base = %q", tc.raw, state, tc.want, pr.BaseBranch)
 			}
 		})
 	}

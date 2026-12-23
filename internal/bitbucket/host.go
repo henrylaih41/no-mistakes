@@ -40,14 +40,15 @@ func (h *Host) Available(_ context.Context) error {
 }
 
 func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error) {
-	pr, err := h.client.FindOpenPRBySourceBranch(ctx, h.repo, branch, base)
+	candidates, err := h.client.listOpenPRsBySourceBranch(ctx, h.repo, branch, base)
 	if err != nil {
 		return nil, err
 	}
-	if pr == nil {
-		return nil, nil
+	var first *scm.PR
+	for _, candidate := range candidates {
+		first = scm.SelectOpenPR(first, h.toPR(candidate.toPullRequest()))
 	}
-	return h.toPR(pr), nil
+	return first, nil
 }
 
 func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PRContent) (*scm.PR, error) {
@@ -82,6 +83,7 @@ func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) 
 	if got == nil {
 		return "", nil
 	}
+	pr.ObserveBaseBranch(got.BaseBranch)
 	return normalizePRState(got.State), nil
 }
 
@@ -226,8 +228,10 @@ func (h *Host) toPR(pr *PullRequest) *scm.PR {
 		return nil
 	}
 	return &scm.PR{
-		Number: strconv.Itoa(pr.ID),
-		URL:    prURL(h.repo, pr.ID, pr.URL),
+		Number:     strconv.Itoa(pr.ID),
+		URL:        prURL(h.repo, pr.ID, pr.URL),
+		BaseBranch: pr.BaseBranch,
+		State:      normalizePRState(pr.State),
 	}
 }
 

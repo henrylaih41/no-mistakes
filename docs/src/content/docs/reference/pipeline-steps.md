@@ -9,7 +9,7 @@ This is the per-step reference. For the overview and rationale, see [Pipeline](/
 intent → rebase → review → test → document → lint → push → pr → ci
 ```
 
-Each step can produce findings, request approval, trigger auto-fix, or apply safe fixes during its own pass. Steps that encounter fatal errors stop the pipeline. Every step that scopes its work to the branch's changes (Review, Test, Document, Lint, PR drafting, CI repair, and repository gate fixes) first fetches the base branch's live remote tip and computes the branch base against it; if that fetch fails, the step fails instead of falling back to a possibly stale cached base ref. Steps can also be pre-skipped when starting a run, skipped by the user, or skipped automatically by the pipeline.
+Each step can produce findings, request approval, trigger auto-fix, or apply safe fixes during its own pass. Steps that encounter fatal errors stop the pipeline. Steps can also be pre-skipped when starting a run, skipped by the user, or skipped automatically by the pipeline.
 Pipeline steps do not treat missing, malformed, or semantically incomplete structured analyzer output as a clean result. Such output never creates a gate that unattended AXI mode can accept.
 The Test evidence analyzer first returns the validation errors to the agent for a bounded correction, and Review runs a fresh review up to three times in total when no-mistakes rejects the reviewer's final output; exhausting either bound, and every other step's invalid analyzer output, still stops the affected step.
 Beyond these core steps, a repository can declare extra checks that run immediately after one of them. [`gates`](/no-mistakes/reference/repo-config/#gates) owns their placement, failure handling, and limits.
@@ -29,6 +29,17 @@ Agent roles that can write, repair, or review tests reject tests whose only evid
 They instead require an executable interface or a typed or normalized semantic model that proves observable behavior.
 Reading a file remains valid when that file is itself an owned output or data contract, and deterministic tests may inspect the final emitted agent prompt as a generated interface; model interpretation is reserved for development-only evaluation.
 Review flags every newly added violation and requires same-pattern tests encountered directly in the accepted change's scope to be removed or made semantic, without expanding the change into a repository-wide test cleanup.
+
+## Branch scope
+
+The run's `--base-branch` takes precedence over [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch). If neither is set, the pipeline uses the repository's default branch.
+Rebase and each new Review use that selection. Once Review approves a head, Test, Document, Lint, repository gate fixes and PR drafting use the branch recorded for that approval, even if the settings change before the run resumes. Checks before approval use the current selection. Review and Document name the branch in their prompts.
+
+The diff covers all changes on your branch since the merge base of the worktree head and the fetched target tip, including work from earlier pushes. If the target cannot be fetched or the two histories have no merge base, the step stops.
+
+[Rebase](#rebase) checks for an empty diff using the target commit it fetched before integration. Each later step that computes a branch diff, including CI repair, fetches the current target tip into a temporary ref. This keeps the remote-tracking ref that protects Push unchanged.
+
+For example, if `integration` already adds two files to `main` and your branch adds one more, a review targeting `integration` checks only the file you added. The default branch still supplies the trusted configuration.
 
 ## Finding decision history
 
@@ -66,19 +77,17 @@ It can fail the run only if cleanup fails after the disambiguation agent leaves 
 
 Fetches the latest authoritative remote state, fetches the configured pushed-branch target, and integrates your branch with those refs - by rebasing onto them, or by merging them in when [`rebase.strategy: merge`](/no-mistakes/reference/repo-config/#rebasestrategy) is configured.
 
-The integration branch used below is the [PR base branch](/no-mistakes/reference/repo-config/#prbase_branch): the repository's forge default branch, or the trusted [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) when configured.
+The integration branch follows the [branch scope rules](#branch-scope).
 
 **Behavior:**
-- Fetches `origin/<PR base branch>` from the remote into the worktree, and also fetches the pushed branch for non-base branches unless the push rewrote branch history. A failed base-branch fetch fails the step before any rebase or head update, rather than integrating against a possibly stale cached `origin/<PR base branch>`; the post-integration empty-diff check reuses that same fetched ref
+- Fetches `origin/<PR base branch>` before integrating or updating the head. If that fetch fails, Rebase stops. For non-base branches, it also fetches the pushed branch unless the push rewrote branch history
 - Without fork routing, the pushed-branch target is `origin/<branch>`
 - With GitHub fork routing, the pushed-branch target is the fork branch fetched into `refs/remotes/no-mistakes-push/<branch>`
 - If the branch is not the PR base branch, tries rebasing onto the pushed-branch target first, then `origin/<PR base branch>`
 - If the push rewrote branch history, skips the pushed-branch rebase target so prior remote autofix commits do not get reintroduced
 - If the push rewrote the PR base branch and `origin/<PR base branch>` advanced after that rewrite, pauses for manual approval before updating the branch
-- If the local default tip equals the branch `HEAD`, treats those local-only commits as the intended delivery work and continues
-- If the local default tip is a strict ancestor of the branch `HEAD`, pauses with an `ask-user` finding instead of silently bundling potentially unrelated local work into the PR
-- The local-default check is best-effort and only fires when the local default tip is ahead of `origin/<PR base branch>` and a strict ancestor of the branch `HEAD`
-- Skips targets that don't exist or are already ancestors
+- Checks for unpushed commits on the local copy of the PR base branch when available. If its tip contains commits missing from `origin/<PR base branch>` and is a strict ancestor of the feature branch's `HEAD`, Rebase pauses with an `ask-user` finding. If the local base tip equals `HEAD`, Rebase treats those commits as intended work and continues
+- Skips a missing pushed-branch ref and any target already in the branch's history
 - If a fast-forward is possible, does a hard-reset instead of a rebase
 - If the diff against the PR base branch is empty after rebase, completes rebase and skips all remaining pipeline steps
 - On conflict: records conflicting files, aborts the rebase, and reports findings
@@ -96,7 +105,7 @@ AI code review of your diff. This is probabilistic evidence, not a security or c
 
 **Behavior:**
 
-- Diffs the base commit against head
+- Checks the files changed since the [merge base with the selected PR target](#branch-scope)
 - Filters out files matching `ignore_patterns` from the repo config
 - On the run's first review pass, classifies the change as small or standard ([`size_tiers`](/no-mistakes/reference/global-config/#size_tiers)) and logs `size tier: ...`; a small change's `review_agents.reviewer` turns run at `size_tiers.small_review_effort`
 - Sends the filtered diff to the agent with structured review instructions and a structured output schema
@@ -139,7 +148,7 @@ AI code review of your diff. This is probabilistic evidence, not a security or c
 - When a review-step fixer round commits and its re-review does not complete, persists that branch's uncertified commit range (lint and document fixer commits do not); the next run's initial review of that range receives the same pipeline-authored provenance framing so the replacement reviewer is not cold. A later rebase remaps the persisted SHAs onto the rewritten head. The range is cleared only after a completed review whose approved head equals or descends from the range tip; parked, failed, skipped, and aborted reviews leave it in place
 - With the default `session_reuse: true`, Claude, Codex, Grok, Pi, and Antigravity reuse one durable fixer session across review-fix turns when every configured fixer for the run supports resume. A later-round fixer that cannot resume makes all fixer turns cold; a resume failure retries the same fix turn in a fresh fixer session, and unsupported agents run cold. The [global configuration reference](/no-mistakes/reference/global-config/#later-round-role-overrides) owns the role-selection rules.
 - Bounds each agent turn independently with [`review_agent_timeout`](/no-mistakes/reference/global-config/#review_agent_timeout): the optional fixer, its fresh session-free rereviewer, and a finalize turn resumed after a park each receive the full wall-clock limit, as do every later fixer and rereviewer; reaching the hard limit cancels that agent and fails the step with measured last-activity or no-output evidence rather than leaving the run active indefinitely
-- Atomically records the exact commit examined when a full review completes successfully; a parked review retains its candidate only for recovery, while failed, skipped, superseded, and legacy reviews grant no inferred approval authority
+- Records the commit examined, target branch and merge base for each review pass, even if it pauses for approval. If the record cannot be saved, Review fails. The gate marks the commit as approved in the same transaction that completes Review. It never infers approval from a parked, failed, skipped, superseded or legacy review
 
 **Approval:** required if any finding other than a follow-up has severity `error` or `warning`, any finding has `action: ask-user`, or a Review fix round leaves a selected finding outstanding. The last condition applies regardless of severity; an unselected `info` finding remains non-blocking. Findings with `action: ask-user` pause for approval instead of entering the normal auto-fix loop. This is for findings that challenge the author's intent, or whose smallest honest remedy would extend the change rather than correct it, not routine correctness, reliability, or security fixes that may need to re-add a small amount of deleted logic. With the default `auto_fix.review: 0`, blocking review findings park for approval even when their action is `auto-fix`; setting repo or global `auto_fix.review` above `0` re-enables the automatic review fix loop for eligible `auto-fix` findings. Findings with `action: no-op` are informational only. The shared [finding-action model](/no-mistakes/concepts/auto-fix/#finding-actions) owns the behavior for a missing `action`.
 
@@ -244,13 +253,13 @@ Pushes the validated branch to the configured push target.
 - Immediately before remote mutation, reloads the durable review-approved commit and refuses to push when that binding is missing, malformed, or unreachable
 - Requires the commit proposed for push to equal or descend from the review-approved commit, allowing commits made by later pipeline steps without authorizing unrelated history
 - Re-reads the push target via `git ls-remote` before pushing
-- Before pushing a non-base branch, refreshes an existing PR attestation using the [pre-push attestation protocol](#pipeline-step-attestation), which owns provider coverage, snapshot selection, and failure behavior.
+- Checks for an open PR even on a direct push to the reviewed base branch. On other branches, Push also refreshes an existing PR attestation using the [pre-push attestation protocol](#pipeline-step-attestation).
 - For existing branches, refuses to force-push when the live remote carries commits the pipeline has not incorporated by patch-id
 - Fails closed when the remote safety check cannot verify whether the push would discard existing remote work
 - Uses `--force-with-lease=<ref>:<sha>` with an explicit SHA anchor for allowed existing-branch rewrites
 - Pushes the exact verified commit SHA instead of mutable worktree `HEAD`
 - Treats the branch as already pushed when the remote already points at that verified commit
-- Retries the push after a transport failure (`unexpected disconnect`, `remote end hung up`, `index-pack failed`, `early EOF`, `inflate: data stream error`, `connection reset`, `RPC failed`, git's `returned error: 5xx`) or an attempt that runs past 5 minutes: three retries after 5 s, 20 s and 60 s, each logged in the step log as `push: transport error (attempt n/4)`. Before each retry it reads the remote ref, and a push that already landed (the error arrived after the remote accepted it) is not repeated. If that read itself fails, the outcome is unknown: no new push runs and the next backoff is spent before reading again. A rejected push (non-fast-forward, stale lease, hook decline, authentication failure) fails at once; git's own `RPC failed; HTTP 4xx` is the one deliberate exception and stays retryable unless the code is 401, 403 or 404. The remote read before the push and the post-push verification read are retried the same way. The attestation write and the gate-mirror update are never retried
+- Retries the push after a transport failure (`unexpected disconnect`, `remote end hung up`, `index-pack failed`, `early EOF`, `inflate: data stream error`, `connection reset`, `RPC failed`, git's `returned error: 5xx`) or an attempt that runs past 5 minutes: three retries after 5 s, 20 s and 60 s, each logged in the step log as `push: transport error (attempt n/4)`. Before each retry it reads the remote ref, and a push that already landed (the error arrived after the remote accepted it) is not repeated. If that read itself fails, the outcome is unknown: no new push runs and the next backoff is spent before reading again. A rejected push (non-fast-forward, stale lease, hook decline, authentication failure) fails at once; git's own `RPC failed; HTTP 4xx` is the one deliberate exception and stays retryable unless the code is 401, 403 or 404. The remote read before the push and the post-push verification read are retried the same way. These transport retries do not apply to the [attestation update](#pipeline-step-attestation) or the gate-mirror update
 - Sends a large push in pieces. When the pack of objects the remote lacks (measured with `git pack-objects`) exceeds 5 MB, a single chain of new commits goes oldest first to a scratch ref, `refs/no-mistakes/tmp/<run id>`, in pieces whose packs stay under 5 MB (a single larger commit is its own piece), each piece with the same transport retry. The ordinary branch push then sends what is left, and the scratch ref is deleted afterwards, also when the push fails. The scratch ref is outside `refs/heads`, so it triggers no `on: push` workflow or branch rule. If measuring or planning the pieces fails or takes longer than 5 minutes, or the new commits are not a single chain (a merge of unpushed histories), the push is not split. A scratch ref that cannot be deleted is logged by name
 - Uses regular push for new branches, and for an append-only update to an existing branch - one whose remote head is already an ancestor of the head being pushed, so nothing can be discarded and the remote itself, rather than a lease anchor, enforces the no-rewrite property an open PR's head depends on. This holds under either [`rebase.strategy`](/no-mistakes/reference/repo-config/#rebasestrategy), since it is a property of the update rather than of how the update was produced
 - When the local gate mirror exists, applies the [private mirror reconciliation contract](/no-mistakes/concepts/gate-model/#private-mirror-reconciliation), including Decision 41-A for the run's exact submitted or last pushed head, while preserving newer descendants through shared worktree refs; skips a missing mirror
@@ -267,7 +276,7 @@ This step never requires approval - it runs automatically after review, test, do
 Creates or updates a pull request.
 
 **Skipped when:**
-- The branch is the [PR base branch](/no-mistakes/reference/repo-config/#prbase_branch) (the repository's forge default branch, or the trusted `pr.base_branch` when configured)
+- The branch is the [selected PR base branch](#branch-scope)
 - The upstream host is not GitHub, GitLab, Forgejo, Bitbucket Cloud (`bitbucket.org`), Azure DevOps (`dev.azure.com` / `*.visualstudio.com`), or Gitea
 - The provider CLI (`gh`, `glab`, `forgejo-axi`, or `tea`) is not installed for GitHub, GitLab, Forgejo, or Gitea (GitHub also skips when `gh` is missing from `PATH`)
 - The provider CLI is not authenticated for GitHub, GitLab, Forgejo, or Gitea (GitHub reports a timed-out or interrupted `gh auth status` separately from auth failure; either still skips)
@@ -276,10 +285,10 @@ Creates or updates a pull request.
 - A legacy or manually edited non-GitHub repo record has `fork_url` set, because fork MR/PR routing is currently GitHub-only
 
 **Behavior:**
-- Checks for an existing PR on the branch, matching by branch alone rather than filtering by base, so a still-open PR against a since-changed [`pr.base_branch`](/no-mistakes/reference/repo-config/#prbase_branch) is found and updated instead of orphaned behind a duplicate
-- Retries the PR host availability check, the existing-PR lookup, state and base binding, base fetch, retarget write, content reads, create and update after a forge 5xx or timeout, on the same schedule as Push. Before retrying a create, it looks the branch up again, and a PR that is there (the create succeeded and only its reply failed) is used instead of opening a second one; a failed lookup means unknown and spends the backoff without creating. A retried update of a templated PR is accepted only when the PR then carries the written body and the provider-effective title. A forge 4xx fails at once.
-- If one exists, updates it. If not, creates a new one against the configured base branch, or the per-run `--base-branch` override when set.
-- A per-run `--base-branch` that disagrees with an existing PR's live forge base retargets that PR (GitHub `gh pr edit --base`, GitLab `glab mr update --target-branch`, Gitea `tea api` PATCH) before updating title and body, but only the run's persisted PR URL or number after `GetPRState` proves it is still open. A sibling first-list-hit is ignored in favor of that identity; a closed or merged persisted identity, a run with no persisted identity, or a provider that cannot retarget, fails closed instead of moving another review object. A rerun inherits the selected run's PR URL only when that PR is not already merged or closed. A repo-config `pr.base_branch` change still does not retarget.
+- Looks up open PRs by source branch alone, so a change to the configured target cannot hide an existing PR. If the run has a saved PR URL, it prefers that PR after confirming it is open. A run with an explicit override stops if its saved PR has closed or merged, except for a direct push to the reviewed base branch with no other open PR. A failed state lookup stops publication.
+- Retries the PR host availability check, the existing-PR lookup, state and base binding, base fetch, content reads, create and update after a forge 5xx or timeout, on the same schedule as Push. Before retrying a create, it looks up the branch again. If it finds a PR, it checks the target before accepting the result. If the lookup fails, it waits for the next retry without creating a duplicate. A retried update of a templated PR is accepted only when the PR then carries the written body and the provider-effective title. A forge 4xx fails at once.
+- Creates a new PR against the reviewed base branch or updates the existing PR in place. Neither a configuration change nor `--base-branch` retargets an open PR. With an explicit `--base-branch`, publication stops if the forge supplies no target for the existing PR.
+- Checks the latest nonempty target the forge reports when confirming creation and again before editing an existing PR, even if the target changed during drafting. If the selected PR has closed or merged, or its target differs from the branch Review checked, publication stops without retrying. For a target mismatch, the error names both branches. For example, if the PR targets `main`, run `no-mistakes rerun --base-branch main` from the source branch.
 - If existing-PR discovery fails or its provider response cannot be decoded and validated as a PR listing for the configured repository, stops instead of treating the result as no PR and creating a duplicate.
 - Uses `gh` for GitHub, `glab` for GitLab, `forgejo-axi` for Forgejo, `tea` for Gitea, the Bitbucket API for Bitbucket Cloud, and `az` for Azure DevOps
 - For GitHub fork routing, keeps `gh --repo` pointed at the parent repository from `origin`, checks existing PRs with the bare branch name, filters matching PRs by head owner, and creates PRs with `--head <fork-owner>:<branch>`
@@ -327,7 +336,13 @@ A CI step approved over still-failing checks also stores `override_reason` on th
 
 Items follow pipeline order, with each repository gate immediately after its anchor. They represent the exact database snapshot when no-mistakes creates or updates the PR body. The attestation includes `pr` and `ci` records even though their human-readable details are not shown in `## Pipeline`; at the normal PR write point those records are commonly `running` and `pending`. The `head_sha` binds that snapshot to the commit it describes, so consumers can reject a stale comment after the PR head changes.
 
-For an existing PR on a non-base branch on any supported provider, every later no-mistakes publication rewrites an existing attestation for the proposed head **before** pushing the branch. This ordering ensures a `synchronize` check cannot observe a newly pushed legitimate head with the old binding. The ordinary Push step replaces the step list with its own current snapshot; a continuity-proven CI repair published without revalidation keeps the prior attested statuses because Review, Test, and Document did not run for that repair. A PR that never carried an attestation remains unchanged. A rewrite error aborts before branch mutation, while an unavailable SCM host skips the rewrite and leaves strict head equality to reject any stale binding. If the attestation write succeeds but the subsequent git push fails, the body can temporarily point ahead of the PR head, and the Push step reports the failure.
+Push and CI repair look up the open PR by source branch even when the run has no saved PR URL. They apply the [PR target checks](#pr) before pushing, including when they read the PR body to update the attestation.
+
+If an older approval lacks a recorded base branch, Push, CI repair and PR publication stop. Run `no-mistakes rerun` from the source branch for a fresh review. Current settings cannot establish which branch an earlier review checked.
+
+For an existing PR on a non-base branch on any supported provider, every later no-mistakes publication rewrites an existing attestation for the proposed head **before** pushing the branch. This ordering ensures a `synchronize` check cannot observe a newly pushed legitimate head with the old binding. The ordinary Push step replaces the step list with its own current snapshot; a continuity-proven CI repair published without revalidation keeps the prior attested statuses because Review, Test, and Document did not run for that repair. A PR that never carried an attestation remains unchanged. An unavailable SCM host skips the rewrite and leaves strict head equality to reject any stale binding.
+
+The gate makes up to three attempts to update the attestation, reading the current body each time. A confirmed target mismatch, closure or merge stops retries immediately. An unresolved write failure stops the push. If the attestation write succeeds but the subsequent git push fails, the body can temporarily point ahead of the PR head, and the Push step reports the failure.
 
 The comment is intentionally data only. It does not declare any step required, passed for a policy, compliant, or mergeable. Consumers can parse the versioned JSON without scraping prose and apply their own policy. The comment stays with the Pipeline header when no-mistakes truncates older human-readable update details to fit a PR-body limit, and is omitted on ordinary, unowned Bitbucket Cloud descriptions. For owned template bodies, see the [provider caveats](/no-mistakes/reference/repo-config/#prtemplate).
 

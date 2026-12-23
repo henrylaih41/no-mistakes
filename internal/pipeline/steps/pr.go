@@ -75,7 +75,10 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 	if strings.HasPrefix(branch, "refs/heads/") {
 		branch = strings.TrimPrefix(branch, "refs/heads/")
 	}
-	baseBranch := effectivePRBaseBranch(sctx)
+	baseBranch, err := publicationBaseBranch(sctx)
+	if err != nil {
+		return nil, err
+	}
 	if branch == baseBranch {
 		sctx.Log(fmt.Sprintf("skipping PR creation on base branch %s", branch))
 		return &pipeline.StepOutcome{Skipped: true}, nil
@@ -106,8 +109,9 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			return nil, err
 		}
 	}
-	baseSHA, err := retryTransportValue(sctx, "fetch default branch", func(ctx context.Context) (string, error) {
-		return resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, err := retryTransportValue(sctx, "fetch PR base branch", func(ctx context.Context) (string, error) {
+		base, _, err := resolveBranchBaseSHA(ctx, sctx, baseBranch)
+		return base, err
 	})
 	if err != nil {
 		return nil, err
@@ -121,7 +125,7 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		return nil, err
 	}
 	existing, err = retryTransportValue(sctx, "read pull request state", func(ctx context.Context) (*scm.PR, error) {
-		return bindExistingPR(ctx, sctx, host, existing)
+		return bindExistingPR(ctx, sctx, host, existing, baseBranch)
 	})
 	if err != nil {
 		return nil, err
@@ -130,15 +134,18 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		var live scm.PRContent
 		if reader, ok := host.(scm.PRContentReader); ok {
 			live, err = retryTransportValue(sctx, "read pull request content", func(ctx context.Context) (scm.PRContent, error) {
-				return reader.GetPRContent(ctx, existing)
+				return readPublicationContent(ctx, reader, existing)
 			})
 			if err != nil {
 				return nil, fmt.Errorf("read existing PR before publication: %w", err)
 			}
+			if err := requireOverrideTarget(sctx, existing); err != nil {
+				return nil, err
+			}
 		} else if template != "" {
 			return nil, fmt.Errorf("provider cannot read existing PR content for author-safe template updates")
 		}
-		sctx.Log(fmt.Sprintf("pull request already exists: %s, updating...", describePR(existing)))
+		sctx.Log(fmt.Sprintf("pull request already exists: %s, updating...", existing.Description()))
 		updated := existing
 		// Removing pr.template must not switch an already owned body back to
 		// destructive drafting. Its live author narrative still wins.
@@ -165,9 +172,6 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			if err != nil {
 				return nil, err
 			}
-			if err := retargetExistingPRIfNeeded(sctx, host, existing, runPRBaseBranch(sctx)); err != nil {
-				return nil, err
-			}
 			if err := updateOwnedPR(sctx, host, existing, live, title, emptyNarrative, appendix, bodyLimit); err != nil {
 				return nil, err
 			}
@@ -176,11 +180,13 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			if err != nil {
 				return nil, err
 			}
-			if err := retargetExistingPRIfNeeded(sctx, host, existing, runPRBaseBranch(sctx)); err != nil {
-				return nil, err
-			}
 			updated, err = retryTransportValue(sctx, "update pull request", func(ctx context.Context) (*scm.PR, error) {
-				return host.UpdatePR(ctx, existing, scm.PRContent(content))
+				if reader, ok := host.(scm.PRContentReader); ok && (provider != scm.ProviderGitLab || content.Title == "") {
+					if _, err := readPublicationContent(ctx, reader, existing); err != nil {
+						return nil, err
+					}
+				}
+				return updatePublication(ctx, host, existing, scm.PRContent(content))
 			})
 			if err != nil {
 				// A revalidation cycle may already have pushed a repaired head. Its
@@ -230,6 +236,10 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 		}
 		return &pipeline.StepOutcome{}, nil
 	}
+	created.ReviewedBaseBranch = baseBranch
+	if err := created.CheckTarget(); err != nil {
+		return nil, err
+	}
 	sctx.Log(fmt.Sprintf("created pull request: %s", created.URL))
 	if err := sctx.DB.UpdateRunPRURL(sctx.Run.ID, created.URL); err != nil {
 		slog.Warn("failed to persist PR URL", "run", sctx.Run.ID, "url", created.URL, "err", err)
@@ -240,7 +250,7 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 			return nil, fmt.Errorf("provider cannot verify the created template body")
 		}
 		actual, err := retryTransportValue(sctx, "read created pull request", func(ctx context.Context) (scm.PRContent, error) {
-			return reader.GetPRContent(ctx, created)
+			return readPublicationContent(ctx, reader, created)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("verify created templated PR: %w", err)
@@ -252,50 +262,79 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 	return &pipeline.StepOutcome{PRURL: created.URL}, nil
 }
 
-// retargetExistingPRIfNeeded moves an already-open PR onto a per-run
-// --base-branch override when the live forge base disagrees. Repo-config
-// pr.base_branch changes still do not retarget: requested is empty in that
-// path, so title and body update in place and CI keeps following the live
-// forge base.
-func retargetExistingPRIfNeeded(sctx *pipeline.StepContext, host scm.Host, existing *scm.PR, requested string) error {
-	requested = strings.TrimSpace(requested)
-	if requested == "" || existing == nil {
-		return nil
+func publicationBaseBranch(sctx *pipeline.StepContext) (string, error) {
+	branch, approved, err := sctx.DB.ApprovedReviewBaseBranch(sctx.Run.ID)
+	if err != nil {
+		return "", fmt.Errorf("read reviewed PR base branch: %w", err)
 	}
-	actual := strings.TrimSpace(existing.BaseBranch)
-	if actual == requested {
-		return nil
+	if head := sctx.Run.ReviewApprovedHeadSHA; !approved && (head == nil || strings.TrimSpace(*head) == "") {
+		return effectivePRBaseBranch(sctx), nil
 	}
-	if err := requireOwnedPRIdentity(sctx, existing); err != nil {
-		return err
+	if strings.TrimSpace(branch) == "" {
+		return "", fmt.Errorf("the approved review has no recorded base branch. From the source branch, run no-mistakes rerun for a fresh review before publishing")
 	}
-	retargeter, ok := host.(scm.PRBaseRetargeter)
-	if !ok {
-		if actual == "" {
-			return fmt.Errorf("existing pull request %s has no readable base branch, and this provider cannot retarget it to %s", describePR(existing), requested)
+	return branch, nil
+}
+
+func bindExistingPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, reviewed string) (*scm.PR, error) {
+	branch := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/")
+	direct := branch == reviewed
+	existing, err := selectOpenPR(ctx, sctx, host, discovered, branch, direct)
+	if err != nil || existing == nil {
+		return nil, err
+	}
+	existing.ReviewedBaseBranch = reviewed
+	if reader, ok := host.(scm.PRBaseBranchReader); ok {
+		if _, readsContent := host.(scm.PRContentReader); readsContent && !direct {
+			return existing, nil
 		}
-		return fmt.Errorf("existing pull request %s targets %s, not %s, and this provider cannot retarget it", describePR(existing), actual, requested)
+		base, err := reader.GetPRBaseBranch(ctx, existing)
+		if err != nil {
+			return nil, fmt.Errorf("read pull request %s base branch: %w", existing.Description(), err)
+		}
+		existing.ObserveBaseBranch(base)
 	}
-	from := actual
-	if from == "" {
-		from = "its current base"
+	if err := requireOverrideTarget(sctx, existing); err != nil {
+		return nil, err
 	}
-	sctx.Log(fmt.Sprintf("retargeting existing pull request %s from %s to %s", describePR(existing), from, requested))
-	if _, err := retryTransportValue(sctx, "retarget pull request", func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, retargeter.SetPRBaseBranch(ctx, existing, requested)
-	}); err != nil {
-		return fmt.Errorf("retarget pull request to %s: %w", requested, err)
+	if err := existing.CheckTarget(); err != nil {
+		return nil, err
 	}
-	existing.BaseBranch = requested
+	return existing, nil
+}
+
+func requireOverrideTarget(sctx *pipeline.StepContext, pr *scm.PR) error {
+	if runPRBaseBranch(sctx) != "" && strings.TrimSpace(pr.BaseBranch) == "" {
+		return fmt.Errorf("cannot confirm that pull request %s targets the requested branch %q", pr.Description(), pr.ReviewedBaseBranch)
+	}
 	return nil
 }
 
-// bindExistingPR prefers the run's persisted PR URL over a branch-only
-// FindPR hit after GetPRState proves that identity is still open. A closed
-// or merged persisted PR is stale: title/body update the discovered PR, and
-// a per-run --base-branch retarget is refused rather than moving either
-// object. First-attach (no persisted URL) keeps the discovered PR.
-func bindExistingPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR) (*scm.PR, error) {
+func readPublicationContent(ctx context.Context, reader scm.PRContentReader, pr *scm.PR) (scm.PRContent, error) {
+	content, err := reader.GetPRContent(ctx, pr)
+	if err != nil && !pr.State.Terminal() {
+		return scm.PRContent{}, err
+	}
+	return content, pr.CheckTarget()
+}
+
+func updatePublication(ctx context.Context, host scm.Host, pr *scm.PR, content scm.PRContent) (*scm.PR, error) {
+	updated, err := host.UpdatePR(ctx, pr, content)
+	if err != nil {
+		return nil, err
+	}
+	if updated != nil {
+		pr.ObserveBaseBranch(updated.BaseBranch)
+		pr.State = updated.State
+	}
+	return updated, pr.CheckTarget()
+}
+
+type prSourceStateReader interface {
+	GetPRStateForSource(context.Context, *scm.PR, string) (scm.PRState, bool, error)
+}
+
+func selectOpenPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Host, discovered *scm.PR, branch string, direct bool) (*scm.PR, error) {
 	owned := runPRURL(sctx)
 	if owned == "" {
 		return discovered, nil
@@ -307,36 +346,48 @@ func bindExistingPR(ctx context.Context, sctx *pipeline.StepContext, host scm.Ho
 	if !samePRIdentity(owned, discovered) {
 		ownedPR = prFromOwnedURL(owned)
 	}
-	state, err := host.GetPRState(ctx, ownedPR)
+	var state scm.PRState
+	var err error
+	matches := true
+	if reader, ok := host.(prSourceStateReader); ok {
+		state, matches, err = reader.GetPRStateForSource(ctx, ownedPR, branch)
+	} else {
+		state, err = host.GetPRState(ctx, ownedPR)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("read persisted pull request %s state: %w", owned, err)
 	}
-	if state != scm.PRStateOpen {
+	if state == scm.PRStateOpen && matches {
+		if ownedPR != discovered && sctx.Log != nil {
+			sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, discovered.Description()))
+		}
+		return ownedPR, nil
+	}
+	if !state.Terminal() && state != scm.PRStateOpen {
+		return nil, fmt.Errorf("cannot confirm persisted pull request %s state: %q", owned, state)
+	}
+	if ownedPR == discovered {
+		if discovered.HasOtherOpen {
+			if state == scm.PRStateOpen {
+				return nil, fmt.Errorf("persisted pull request %s has a different source and another open pull request uses this branch", owned)
+			}
+			return nil, fmt.Errorf("%w: persisted pull request %s is stale (%s) and another open pull request uses this branch", scm.ErrPRNotOpen, owned, strings.ToLower(string(state)))
+		}
+		discovered = nil
+	}
+	if direct && discovered == nil {
+		return nil, sctx.DB.ClearRunPR(sctx.Run)
+	}
+	if state == scm.PRStateOpen {
 		if runPRBaseBranch(sctx) != "" {
-			return nil, fmt.Errorf("persisted pull request %s is stale (%s); refusing to retarget another pull request", owned, strings.ToLower(string(state)))
+			return nil, fmt.Errorf("persisted pull request %s has a different source, refusing to update another pull request", owned)
 		}
-		return discovered, nil
+		return discovered, sctx.DB.ClearRunPR(sctx.Run)
 	}
-	existing := discovered
-	if !samePRIdentity(owned, discovered) {
-		existing = ownedPR
-		if sctx != nil && sctx.Log != nil {
-			sctx.Log(fmt.Sprintf("using persisted pull request %s instead of discovered %s", owned, describePR(discovered)))
-		}
+	if runPRBaseBranch(sctx) != "" {
+		return nil, fmt.Errorf("persisted pull request %s is stale (%s), refusing to update another pull request", owned, strings.ToLower(string(state)))
 	}
-	if strings.TrimSpace(existing.BaseBranch) != "" {
-		return existing, nil
-	}
-	reader, ok := host.(scm.PRBaseBranchReader)
-	if !ok {
-		return existing, nil
-	}
-	base, err := reader.GetPRBaseBranch(ctx, existing)
-	if err != nil {
-		return nil, fmt.Errorf("read persisted pull request %s: %w", owned, err)
-	}
-	existing.BaseBranch = strings.TrimSpace(base)
-	return existing, nil
+	return discovered, nil
 }
 
 func prFromOwnedURL(owned string) *scm.PR {
@@ -345,22 +396,6 @@ func prFromOwnedURL(owned string) *scm.PR {
 		pr.Number = n
 	}
 	return pr
-}
-
-// requireOwnedPRIdentity fails closed unless the PR about to be mutated is
-// proven to be the run's persisted review object. Retarget uses this before
-// any base move. Title/body update of a first-attach FindPR hit (no
-// persisted URL) still proceeds so a later pr.base_branch change updates
-// the open PR instead of opening a duplicate.
-func requireOwnedPRIdentity(sctx *pipeline.StepContext, existing *scm.PR) error {
-	owned := runPRURL(sctx)
-	if owned == "" {
-		return fmt.Errorf("refusing to retarget pull request %s: this run has no persisted PR identity", describePR(existing))
-	}
-	if samePRIdentity(owned, existing) {
-		return nil
-	}
-	return fmt.Errorf("discovered pull request %s does not match this run's persisted pull request %s", describePR(existing), owned)
 }
 
 func runPRURL(sctx *pipeline.StepContext) string {
@@ -384,19 +419,6 @@ func samePRIdentity(ownedURL string, discovered *scm.PR) bool {
 		return false
 	}
 	return discovered.Number != "" && discovered.Number == ownedNum
-}
-
-func describePR(pr *scm.PR) string {
-	if pr == nil {
-		return ""
-	}
-	if pr.URL != "" {
-		return pr.URL
-	}
-	if pr.Number != "" {
-		return "#" + pr.Number
-	}
-	return ""
 }
 
 // buildPRContent drafts the pull request title and body and then applies the

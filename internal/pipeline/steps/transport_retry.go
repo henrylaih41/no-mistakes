@@ -2,12 +2,14 @@ package steps
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/scm"
 )
 
 // Transport retry: the Push and PR steps run last, after review and test, so
@@ -59,6 +61,10 @@ var (
 	gitRPCTransient4xx = regexp.MustCompile(`rpc failed; http (?:40[0256789]|4[1-9]\d)(?: curl \d+ the requested url returned error: \d+)?`)
 )
 
+func isPublicationRefusal(err error) bool {
+	return errors.Is(err, scm.ErrPRTargetMismatch) || errors.Is(err, scm.ErrPRNotOpen)
+}
+
 func isTransportError(err error) bool {
 	if err == nil {
 		return false
@@ -82,12 +88,12 @@ func isTransportError(err error) bool {
 // with transportBackoff. attempt receives a context bounded by
 // transportAttemptTimeout.
 //
-// A transport error can arrive after the remote already accepted the work, so
-// after each backoff landed (when non-nil) is asked whether the attempt took
-// effect; if it did, the retry is skipped and the call succeeds. A landed
-// error means unknown, never "not landed": no new attempt runs, the backoff
-// slot is spent, and landed is asked again after the next one. When the
-// budget is spent the last attempt's error is returned.
+// A transport error can arrive after the remote accepted the work. After
+// each backoff, landed (when set) checks whether the attempt took effect.
+// Success avoids a duplicate write. A publication refusal from either call
+// stops retries immediately. Other lookup errors leave the result unknown,
+// so the next backoff leads to another lookup without repeating the write.
+// When the budget runs out, the last attempt's error is returned.
 func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx context.Context) error, landed func(ctx context.Context) (bool, error)) error {
 	attempts := len(transportBackoff) + 1
 	var err error
@@ -105,7 +111,7 @@ func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx co
 	}
 	run()
 	for i := 0; ; i++ {
-		if err == nil || sctx.Ctx.Err() != nil {
+		if err == nil || isPublicationRefusal(err) || sctx.Ctx.Err() != nil {
 			return err
 		}
 		if !timedOut && !isTransportError(err) {
@@ -126,6 +132,9 @@ func retryTransport(sctx *pipeline.StepContext, what string, attempt func(ctx co
 			checkCtx, cancel := context.WithTimeout(sctx.Ctx, transportAttemptTimeout)
 			ok, lookupErr := landed(checkCtx)
 			cancel()
+			if isPublicationRefusal(lookupErr) {
+				return lookupErr
+			}
 			if lookupErr != nil {
 				sctx.Log(fmt.Sprintf("%s: could not confirm whether the earlier attempt landed: %s", what, oneLine(lookupErr.Error())))
 				continue

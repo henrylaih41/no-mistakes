@@ -34,7 +34,7 @@ func (s *TestStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	}
 	ctx := sctx.Ctx
 	startHead := sctx.Run.HeadSHA
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
+	base, err := resolveCheckBase(sctx)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +94,7 @@ Rules:
 - The summary must be one concise sentence fragment suitable for a git commit subject.
 - Keep the summary under 10 words.%s`,
 			sctx.Run.Branch,
-			baseSHA,
+			base.SHA,
 			sctx.Run.HeadSHA,
 			historySection,
 		)
@@ -159,7 +159,7 @@ Previous test findings to address:
 	}
 	if !sctx.Config.Test.LiveValidation {
 		return testWithoutLiveValidation(sctx, testTurnInputs{
-			baseSHA:          baseSHA,
+			baseSHA:          base.SHA,
 			startHead:        startHead,
 			planSection:      planSection,
 			tested:           tested,
@@ -266,7 +266,7 @@ Rules:
 - If every scenario passes and there are no issues, return an empty findings array.
 - Set action to "ask-user" when a test failure seems desired and you question the author's intent of having the test in the first place. Set action to "auto-fix" for objective failures that can be safely fixed. Set action to "no-op" for informational notes.%s%s`,
 		sctx.Run.Branch,
-		baseSHA,
+		base.SHA,
 		sctx.Run.HeadSHA,
 		configuredTestCommand,
 		trustedRunbook,

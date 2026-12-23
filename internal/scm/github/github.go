@@ -236,30 +236,55 @@ func parsePullRequestURL(raw, expectedHost, expectedRepo string) (int, error) {
 	return number, nil
 }
 
+type prSource struct {
+	HeadRefName         string
+	IsCrossRepository   *bool
+	HeadRepositoryOwner struct {
+		Login string
+	}
+}
+
+func (h *Host) sourceFields() string {
+	if h.forkOwner != "" {
+		return "headRefName,headRepositoryOwner"
+	}
+	return "headRefName,isCrossRepository"
+}
+
+func (h *Host) matchesSource(source prSource, branch string) (bool, error) {
+	if strings.TrimSpace(source.HeadRefName) == "" {
+		return false, errors.New("missing headRefName")
+	}
+	if h.forkOwner == "" {
+		if source.IsCrossRepository == nil {
+			return false, errors.New("missing isCrossRepository")
+		}
+		return source.HeadRefName == branch && !*source.IsCrossRepository, nil
+	}
+	owner := strings.TrimSpace(source.HeadRepositoryOwner.Login)
+	if owner == "" {
+		return false, errors.New("missing headRepositoryOwner login")
+	}
+	return source.HeadRefName == branch && strings.EqualFold(owner, h.forkOwner), nil
+}
+
 func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error) {
 	args := []string{"pr", "list", "--head", branch}
 	if strings.TrimSpace(base) != "" {
 		args = append(args, "--base", base)
 	}
 	args = append(args, h.repoArgs()...)
-	jsonFields := "number,url,baseRefName"
-	if h.forkOwner != "" {
-		jsonFields = "number,url,baseRefName,headRefName,headRepositoryOwner"
-	}
-	args = append(args, "--state", "open", "--json", jsonFields)
+	args = append(args, "--state", "open", "--json", "number,url,baseRefName,"+h.sourceFields())
 	cmd := h.cmd(ctx, "gh", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("gh pr list: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	var prs []struct {
-		Number              int    `json:"number"`
-		URL                 string `json:"url"`
-		BaseRefName         string `json:"baseRefName"`
-		HeadRefName         string `json:"headRefName"`
-		HeadRepositoryOwner *struct {
-			Login string `json:"login"`
-		} `json:"headRepositoryOwner"`
+		Number      int    `json:"number"`
+		URL         string `json:"url"`
+		BaseRefName string `json:"baseRefName"`
+		prSource
 	}
 	if err := json.Unmarshal(out, &prs); err != nil {
 		return nil, fmt.Errorf("parse gh pr list JSON: %w", err)
@@ -267,10 +292,7 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 	if prs == nil {
 		return nil, errors.New("parse gh pr list JSON: expected array")
 	}
-	if len(prs) == 0 {
-		return nil, nil
-	}
-	prNumbers := make([]string, len(prs))
+	var first *scm.PR
 	for i, candidate := range prs {
 		if candidate.Number <= 0 {
 			return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing positive PR number", i)
@@ -286,43 +308,20 @@ func (h *Host) FindPR(ctx context.Context, branch, base string) (*scm.PR, error)
 		if candidate.Number != number {
 			return nil, fmt.Errorf("parse gh pr list JSON: entry %d PR number %d does not match URL number %d", i, candidate.Number, number)
 		}
-		prNumbers[i] = strconv.Itoa(candidate.Number)
-		if h.forkOwner != "" {
-			if strings.TrimSpace(candidate.HeadRefName) == "" {
-				return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing headRefName", i)
-			}
-			if candidate.HeadRepositoryOwner == nil || strings.TrimSpace(candidate.HeadRepositoryOwner.Login) == "" {
-				return nil, fmt.Errorf("parse gh pr list JSON: entry %d missing headRepositoryOwner login", i)
-			}
+		matches, err := h.matchesSource(candidate.prSource, branch)
+		if err != nil {
+			return nil, fmt.Errorf("parse gh pr list JSON: entry %d %w", i, err)
 		}
-	}
-	for i, candidate := range prs {
-		if !h.matchesHead(candidate.HeadRefName, candidate.HeadRepositoryOwner, branch) {
+		if !matches {
 			continue
 		}
-		pr := &scm.PR{
-			Number:     prNumbers[i],
-			URL:        strings.TrimSpace(candidate.URL),
+		first = scm.SelectOpenPR(first, &scm.PR{
+			Number:     strconv.Itoa(number),
+			URL:        url,
 			BaseBranch: strings.TrimSpace(candidate.BaseRefName),
-		}
-		return pr, nil
+		})
 	}
-	return nil, nil
-}
-
-func (h *Host) matchesHead(headRefName string, owner *struct {
-	Login string `json:"login"`
-}, branch string) bool {
-	if h.forkOwner == "" {
-		return true
-	}
-	if strings.TrimSpace(headRefName) != "" && headRefName != branch {
-		return false
-	}
-	if owner == nil {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(owner.Login), h.forkOwner)
+	return first, nil
 }
 
 func (h *Host) CreatePR(ctx context.Context, branch, base string, content scm.PRContent) (*scm.PR, error) {
@@ -368,42 +367,39 @@ func (h *Host) UpdatePR(ctx context.Context, pr *scm.PR, content scm.PRContent) 
 
 var _ scm.PRContentReader = (*Host)(nil)
 
-func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, error) {
-	selector, err := prSelector(pr)
-	if err != nil {
-		return scm.PRContent{}, err
-	}
-	args := append([]string{"pr", "view", selector}, h.repoArgs()...)
-	args = append(args, "--json", "title,body")
-	out, err := h.cmd(ctx, "gh", args...).Output()
-	if err != nil {
-		return scm.PRContent{}, fmt.Errorf("gh pr view: %w", withStderr(err))
-	}
-	var parsed struct {
-		Title *string `json:"title"`
-		Body  *string `json:"body"`
-	}
-	if err := json.Unmarshal(out, &parsed); err != nil {
-		return scm.PRContent{}, fmt.Errorf("parse gh pr view: %w", err)
-	}
-	if parsed.Title == nil || parsed.Body == nil {
-		return scm.PRContent{}, fmt.Errorf("parse gh pr view: missing or null title/body")
-	}
-	return scm.PRContent{Title: *parsed.Title, Body: *parsed.Body}, nil
-}
-
-func (h *Host) SetPRBaseBranch(ctx context.Context, pr *scm.PR, baseBranch string) error {
+func (h *Host) viewPR(ctx context.Context, pr *scm.PR, fields string, result any) error {
 	selector, err := prSelector(pr)
 	if err != nil {
 		return err
 	}
-	args := append([]string{"pr", "edit", selector}, h.repoArgs()...)
-	args = append(args, "--base", baseBranch)
-	cmd := h.cmd(ctx, "gh", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("gh pr edit --base: %s: %w", strings.TrimSpace(string(out)), err)
+	args := append([]string{"pr", "view", selector}, h.repoArgs()...)
+	args = append(args, "--json", fields)
+	out, err := h.cmd(ctx, "gh", args...).Output()
+	if err != nil {
+		return fmt.Errorf("gh pr view: %w", withStderr(err))
+	}
+	if err := json.Unmarshal(out, result); err != nil {
+		return fmt.Errorf("parse gh pr view: %w", err)
 	}
 	return nil
+}
+
+func (h *Host) GetPRContent(ctx context.Context, pr *scm.PR) (scm.PRContent, error) {
+	var parsed struct {
+		Title       *string `json:"title"`
+		Body        *string `json:"body"`
+		BaseRefName string  `json:"baseRefName"`
+		State       string  `json:"state"`
+	}
+	if err := h.viewPR(ctx, pr, "title,body,baseRefName,state", &parsed); err != nil {
+		return scm.PRContent{}, err
+	}
+	pr.State = normalizePRState(parsed.State)
+	if parsed.Title == nil || parsed.Body == nil {
+		return scm.PRContent{}, fmt.Errorf("parse gh pr view: missing or null title/body")
+	}
+	pr.ObserveBaseBranch(parsed.BaseRefName)
+	return scm.PRContent{Title: *parsed.Title, Body: *parsed.Body}, nil
 }
 
 // withStderr adds the CLI's stderr to the error of a failed cmd.Output(), which
@@ -418,6 +414,22 @@ func withStderr(err error) error {
 		}
 	}
 	return err
+}
+
+func (h *Host) GetPRStateForSource(ctx context.Context, pr *scm.PR, branch string) (scm.PRState, bool, error) {
+	var result struct {
+		State string
+		prSource
+	}
+	if err := h.viewPR(ctx, pr, "state,"+h.sourceFields(), &result); err != nil {
+		return "", false, err
+	}
+	state := normalizePRState(result.State)
+	if state != scm.PRStateOpen {
+		return state, false, nil
+	}
+	matches, err := h.matchesSource(result.prSource, branch)
+	return state, matches, err
 }
 
 func (h *Host) GetPRState(ctx context.Context, pr *scm.PR) (scm.PRState, error) {

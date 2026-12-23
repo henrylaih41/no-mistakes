@@ -105,6 +105,13 @@ type sourceInvocation struct {
 // having no case at all.
 var ErrNoCapturableReview = errors.New("run has no capturable review pass")
 
+func completedReviewHead(round *db.StepRound) string {
+	if strings.TrimSpace(stringValue(round.FindingsJSON)) == "" {
+		return ""
+	}
+	return strings.TrimSpace(stringValue(round.ReviewedHeadSHA))
+}
+
 // Capture exports every persisted review pass from one real run. It reads the
 // production state only; it never starts the daemon, changes a gate, fetches,
 // or sends data anywhere.
@@ -175,7 +182,8 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 	}
 	captured := make([]Case, 0, len(reviewRounds))
 	for _, round := range reviewRounds {
-		if round.FindingsJSON == nil || strings.TrimSpace(*round.FindingsJSON) == "" {
+		reviewedSHA := completedReviewHead(round)
+		if reviewedSHA == "" {
 			// An interrupted or cancelled later round is not a replayable
 			// pass. Skip it so a completed sibling of the same run can still
 			// be captured rather than failing the whole export.
@@ -185,10 +193,6 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 		labels := goldFromRound(round, decision, runPRState(run))
 		if !labels.HasGold() && (reviewStep.Status == types.StepStatusAwaitingApproval || reviewStep.Status == types.StepStatusFixReview) {
 			return nil, fmt.Errorf("%w: review round %q has no recorded gate decision", ErrNoCapturableReview, round.ID)
-		}
-		reviewedSHA := run.HeadSHA
-		if round.ReviewedHeadSHA != nil && strings.TrimSpace(*round.ReviewedHeadSHA) != "" {
-			reviewedSHA = strings.TrimSpace(*round.ReviewedHeadSHA)
 		}
 		if round.StartingHeadSHA == nil || strings.TrimSpace(*round.StartingHeadSHA) == "" || round.TrustedConfigSHA == nil || strings.TrimSpace(*round.TrustedConfigSHA) == "" || len(round.GlobalConfigYAML) == 0 || len(round.RepoConfigYAML) == 0 {
 			// Provenance is a point-in-time snapshot of configuration that no
@@ -209,7 +213,7 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 			return nil, fmt.Errorf("read review round %q repository configuration: %w", round.ID, err)
 		}
 		repoConfigBytes := append([]byte(nil), round.RepoConfigYAML...)
-		replayBaseSHA, err := effectiveReplayBase(ctx, gateDir, run.BaseSHA, reviewedSHA, trustedSHA)
+		replayBaseSHA, err := effectiveReplayBase(ctx, gateDir, round.ReviewBase, run.BaseSHA, reviewedSHA, trustedSHA)
 		if err != nil {
 			return nil, err
 		}
@@ -240,7 +244,7 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 		manifest := Manifest{
 			Version: manifestVersion, ID: caseID, SourceRunID: run.ID, SourceRoundID: round.ID,
 			CapturedAt: time.Now().Unix(), RepoFingerprint: fingerprint(repo.UpstreamURL),
-			Branch: run.Branch, DefaultBranch: repo.DefaultBranch, BaseSHA: replayBaseSHA,
+			Branch: run.Branch, DefaultBranch: repo.DefaultBranch, ReviewBaseBranch: round.ReviewBase.Branch, BaseSHA: replayBaseSHA,
 			HeadSHA: run.HeadSHA, StartingHeadSHA: startingSHA, ReviewedHeadSHA: reviewedSHA, TrustedConfigSHA: trustedSHA,
 			ChangedFiles: changedFiles, ChangedLines: changedLines,
 		}
@@ -276,12 +280,13 @@ func Capture(ctx context.Context, store *Store, p *paths.Paths, database *db.DB,
 	return captured, nil
 }
 
-// effectiveReplayBase reproduces ReviewStep's branch-scoped base: the merge
-// base of the reviewed head and the pinned default branch. Run.BaseSHA is the
-// received-push old SHA, which may be a previous feature tip rather than the
-// review base. It is only a legacy fallback when the merge-base cannot be
-// recovered from an older gate.
-func effectiveReplayBase(ctx context.Context, gateDir, recordedBase, head, trustedSHA string) (string, error) {
+func effectiveReplayBase(ctx context.Context, gateDir string, base db.ReviewBase, recordedBase, head, trustedSHA string) (string, error) {
+	if base != (db.ReviewBase{}) {
+		if base.Branch == "" || base.SHA == "" {
+			return "", fmt.Errorf("incomplete review base for %s", head)
+		}
+		return base.SHA, nil
+	}
 	if base, err := git.Run(ctx, gateDir, "merge-base", head, trustedSHA); err == nil && strings.TrimSpace(base) != "" {
 		return strings.TrimSpace(base), nil
 	}

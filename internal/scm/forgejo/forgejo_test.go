@@ -303,9 +303,10 @@ func TestPRLifecycleCommandsAndIdempotentCreate(t *testing.T) {
 	if _, err := host.UpdatePR(context.Background(), created, scm.PRContent{Title: "New title", Body: "new body"}); err != nil {
 		t.Fatalf("UpdatePR() error = %v", err)
 	}
+	created.BaseBranch = "stale"
 	state, err := host.GetPRState(context.Background(), created)
-	if err != nil || state != scm.PRStateOpen {
-		t.Fatalf("GetPRState() = (%q, %v)", state, err)
+	if err != nil || state != scm.PRStateOpen || created.BaseBranch != "main" {
+		t.Fatalf("GetPRState() = (%q, %v), base = %q", state, err, created.BaseBranch)
 	}
 
 	want := [][]string{

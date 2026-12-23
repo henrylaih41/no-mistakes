@@ -19,7 +19,7 @@ import (
 )
 
 // RebaseStep syncs the pushed branch with the configured push target and the
-// latest default branch from upstream.
+// selected PR base branch from upstream.
 type RebaseStep struct{}
 
 func (s *RebaseStep) Name() types.StepName { return types.StepRebase }
@@ -47,7 +47,8 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	forcePush := isForcePushAgainstRemote(ctx, sctx.WorkDir, pushRemote, branch, branchTarget, sctx.Run.BaseSHA)
 
 	sctx.Log("fetching latest upstream state...")
-	if err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch); err != nil {
+	baseTip, err := fetchRunUpstreamBranch(ctx, sctx, defaultBranch)
+	if err != nil {
 		return nil, fmt.Errorf("fetch base branch %q before rebase: %w", defaultBranch, err)
 	}
 	// Sync the push branch's remote-tracking ref only when we are about to rebase
@@ -62,7 +63,7 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	// what lets the push step's content check catch that case.
 	if !forcePush && branch != "" && branch != defaultBranch {
 		if strings.TrimSpace(sctx.Repo.ForkURL) == "" {
-			if err := fetchRunUpstreamBranch(ctx, sctx, branch); err != nil {
+			if _, err := fetchRunUpstreamBranch(ctx, sctx, branch); err != nil {
 				sctx.LogFile(fmt.Sprintf("warning: could not fetch origin/%s: %v", branch, err))
 			}
 		} else if err := git.FetchRemoteBranchToRef(ctx, sctx.WorkDir, pushRemote, branch, branchTarget); err != nil {
@@ -70,11 +71,6 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}
 	}
 
-	// Stop before rebasing when the gated branch carries commits that live on
-	// the contributor's local default branch but were never pushed to
-	// origin/<default>. Rebasing onto the fresh remote default keeps those
-	// commits in the branch's history, so the PR may bundle another
-	// workstream's unpushed work. Surface the ambiguity for a human decision.
 	if outcome := detectBundledLocalDefaultCommits(ctx, sctx, branch, defaultBranch); outcome != nil {
 		return outcome, nil
 	}
@@ -117,7 +113,7 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 				return nil, err
 			}
 		}
-		outcome, err := updateHeadSHA(ctx, sctx)
+		outcome, err := updateHeadSHA(ctx, sctx, defaultBranch, baseTip)
 		if err == nil {
 			if sctx.Run.HeadSHA == before {
 				outcome.FixSummary = NoChangesAppliedSummary
@@ -170,7 +166,7 @@ func (s *RebaseStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		}, nil
 	}
 
-	return updateHeadSHA(ctx, sctx)
+	return updateHeadSHA(ctx, sctx, defaultBranch, baseTip)
 }
 
 // rebaseTargets returns the ordered list of refs to rebase onto.
@@ -199,9 +195,9 @@ func forcePushRebaseTargets(branch, defaultBranch string) []string {
 	return []string{"origin/" + defaultBranch}
 }
 
-// effectivePRBaseBranch resolves the branch used as the integration base for
-// rebases. Per-run overrides win over repo config; the repository default
-// remains the fallback when neither selects a separate PR target branch.
+// effectivePRBaseBranch selects the same target for integration and diff
+// calculations. The run overrides the repository setting, which in turn
+// overrides the default branch.
 func effectivePRBaseBranch(sctx *pipeline.StepContext) string {
 	defaultBranch := strings.TrimSpace(sctx.Repo.DefaultBranch)
 	if runBase := runPRBaseBranch(sctx); runBase != "" {
@@ -215,21 +211,11 @@ func effectivePRBaseBranch(sctx *pipeline.StepContext) string {
 	return defaultBranch
 }
 
-// detectBundledLocalDefaultCommits returns a blocking finding when the gated
-// branch carries commits that exist on the contributor's local default branch
-// but were never pushed to origin/<default>. In multi-session / monorepo setups
-// the local default branch routinely carries another workstream's unpushed
-// work; branching a fix off that local tip silently drags it into the PR when
-// the branch is rebased onto the remote default. Returns nil when no such
-// divergence is detected so the run proceeds normally.
-//
-// It only flags commits the branch actually carries: it reads the local default
-// tip from the working repo, confirms that tip is ahead of origin/<default> and
-// is a strict ancestor of the branch HEAD, then enumerates the unpushed commits.
-// Equal tips are the common commit-on-main-then-name-a-branch workflow, not
-// evidence of an additional bundled workstream.
-// Detection is best-effort - if the local default tip advanced past the branch
-// point, or the working repo cannot be read, it returns nil rather than guess.
+// detectBundledLocalDefaultCommits flags unpushed work from the local copy
+// of the selected PR base. Rebasing onto the remote tip would keep those
+// commits in the PR even if they belong to another change. Only a strict
+// ancestor of HEAD triggers the check. If the local base has advanced past
+// the branch point or the working repo is unreadable, we cannot tell.
 func detectBundledLocalDefaultCommits(ctx context.Context, sctx *pipeline.StepContext, branch, defaultBranch string) *pipeline.StepOutcome {
 	if branch == "" || branch == defaultBranch {
 		return nil
@@ -250,16 +236,14 @@ func detectBundledLocalDefaultCommits(ctx context.Context, sctx *pipeline.StepCo
 	if _, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}"); err != nil {
 		return nil
 	}
-	// The local default tip must be present in the gate's object store (it is
+	// The local base tip must be present in the gate's object store (it is
 	// when the branch carries it as an ancestor) for the reachability checks.
 	if _, err := git.Run(ctx, sctx.WorkDir, "rev-parse", "--verify", "--quiet", localTip+"^{commit}"); err != nil {
 		return nil
 	}
-	// Already pushed (local default not ahead of remote) -> nothing bundled.
 	if isAncestor(ctx, sctx.WorkDir, localTip, remoteRef) {
 		return nil
 	}
-	// The branch must actually carry the local default tip's commits.
 	if !isAncestor(ctx, sctx.WorkDir, localTip, "HEAD") {
 		return nil
 	}
@@ -277,7 +261,7 @@ func detectBundledLocalDefaultCommits(ctx context.Context, sctx *pipeline.StepCo
 	}
 	commits := strings.Split(strings.TrimSpace(subjects), "\n")
 	// Report the proposed PR, not a two-dot comparison that can count
-	// upstream-only changes as removals from an outdated local default tip.
+	// upstream-only changes as removals from an outdated local base tip.
 	base, baseErr := git.Run(ctx, sctx.WorkDir, "merge-base", remoteRef, "HEAD")
 	var files []string
 	var filesErr error
@@ -310,7 +294,7 @@ func detectBundledLocalDefaultCommits(ctx context.Context, sctx *pipeline.StepCo
 			File:        firstFile,
 			Description: description,
 			// Bundling another workstream's unpushed commits is a workflow call
-			// the contributor must make (push <default>, rebase, or proceed); the
+			// the contributor must make (push the base, rebase, or proceed). The
 			// pipeline cannot safely auto-resolve it. Mark it ask-user so the gate
 			// classifies it correctly and the driving agent escalates.
 			Action: types.ActionAskUser,
@@ -804,9 +788,9 @@ func dedupeRebaseFindings(findings []Finding) []Finding {
 	return filtered
 }
 
-// updateHeadSHA syncs the run's head SHA after rebase and checks for an empty diff.
-// When the branch diff against the default branch is empty, SkipRemaining is set.
-func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext) (*pipeline.StepOutcome, error) {
+// updateHeadSHA records the integrated head and skips the remaining steps
+// when the branch has no changes since its merge base with the PR target.
+func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext, defaultBranch, baseTip string) (*pipeline.StepOutcome, error) {
 	headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve head after rebase: %w", err)
@@ -821,15 +805,11 @@ func updateHeadSHA(ctx context.Context, sctx *pipeline.StepContext) (*pipeline.S
 		sctx.Log(fmt.Sprintf("updated head SHA to %s", shortSHA(headSHA)))
 	}
 
-	// Check if the branch has any diff against the default branch.
-	// If the diff is empty (e.g. branch was already merged), skip remaining steps.
-	// Execute already fetched the base branch (fail-closed) before integrating,
-	// so reuse that ref instead of fetching again after HEAD was rewritten and
-	// persisted: a failure here could not undo either.
-	defaultBranch := effectivePRBaseBranch(sctx)
-	baseSHA := mergeBaseWithDefaultBranch(ctx, sctx.WorkDir, defaultBranch)
-	if baseSHA == "" {
-		baseSHA = resolveBaseSHA(ctx, sctx.WorkDir, sctx.Run.BaseSHA, defaultBranch)
+	// Reuse the target commit fetched before integration. A second fetch
+	// could see a different tip or fail after we persisted the new head.
+	baseSHA, err := mergeBaseWithTarget(ctx, sctx.WorkDir, defaultBranch, baseTip)
+	if err != nil {
+		return nil, err
 	}
 	diff, err := git.Diff(ctx, sctx.WorkDir, baseSHA, "HEAD")
 	if err == nil && strings.TrimSpace(diff) == "" {

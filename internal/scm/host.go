@@ -97,7 +97,59 @@ type PR struct {
 	// BaseBranch is the forge's actual target branch for this PR. It is
 	// authoritative once a PR exists and protects resumed CI repair from a
 	// later configuration change.
-	BaseBranch string
+	BaseBranch         string
+	ReviewedBaseBranch string
+	State              PRState
+	HasOtherOpen       bool
+}
+
+func SelectOpenPR(first, candidate *PR) *PR {
+	if candidate.State.Terminal() {
+		return first
+	}
+	if first == nil {
+		return candidate
+	}
+	distinct := first.Number != candidate.Number
+	if first.Number == "" || candidate.Number == "" {
+		distinct = !strings.EqualFold(strings.TrimRight(first.URL, "/"), strings.TrimRight(candidate.URL, "/"))
+	}
+	first.HasOtherOpen = first.HasOtherOpen || distinct
+	return first
+}
+
+func (pr *PR) ObserveBaseBranch(base string) {
+	if base = strings.TrimSpace(base); base != "" {
+		pr.BaseBranch = base
+	}
+}
+
+var ErrPRTargetMismatch = errors.New("pull request target mismatch")
+var ErrPRNotOpen = errors.New("pull request is no longer open")
+
+func (pr *PR) CheckTarget() error {
+	if pr.State.Terminal() {
+		return fmt.Errorf("%w: %s is %s", ErrPRNotOpen, pr.Description(), strings.ToLower(string(pr.State)))
+	}
+	actual := strings.TrimSpace(pr.BaseBranch)
+	reviewed := strings.TrimSpace(pr.ReviewedBaseBranch)
+	if actual != "" && reviewed != "" && actual != reviewed {
+		return fmt.Errorf("%w: pull request %s targets %q but Review checked %q. From the source branch, run no-mistakes rerun --base-branch '%s'", ErrPRTargetMismatch, pr.Description(), actual, reviewed, strings.ReplaceAll(actual, "'", "'\"'\"'"))
+	}
+	return nil
+}
+
+func (pr *PR) Description() string {
+	if pr == nil {
+		return ""
+	}
+	if pr.URL != "" {
+		return pr.URL
+	}
+	if pr.Number != "" {
+		return "#" + pr.Number
+	}
+	return ""
 }
 
 // PRContent is the title + body for creating or updating a PR.
@@ -114,6 +166,17 @@ const (
 	PRStateMerged PRState = "MERGED"
 	PRStateClosed PRState = "CLOSED"
 )
+
+func (s PRState) Terminal() bool {
+	return s == PRStateClosed || s == PRStateMerged
+}
+
+func PullState(state string, merged bool) PRState {
+	if merged {
+		return PRStateMerged
+	}
+	return PRState(strings.ToUpper(strings.TrimSpace(state)))
+}
 
 // MergeableState is the normalized merge-conflict status of a PR.
 type MergeableState string
@@ -403,17 +466,6 @@ type Host interface {
 // resumed after repository configuration changes.
 type PRBaseBranchReader interface {
 	GetPRBaseBranch(ctx context.Context, pr *PR) (string, error)
-}
-
-// PRBaseRetargeter is implemented by providers that can change an existing
-// PR's target branch. The PR step uses it when a per-run --base-branch override
-// disagrees with the live forge base of an already-open PR. A host that does
-// not implement this, including when the live base is unread, must fail closed
-// rather than rewrite title and body against a base it did not move. A
-// repo-config pr.base_branch change still does not retarget; that path updates
-// title and body only so a still-open PR is not orphaned behind a duplicate.
-type PRBaseRetargeter interface {
-	SetPRBaseBranch(ctx context.Context, pr *PR, baseBranch string) error
 }
 
 // PRTitleResolver is implemented by providers whose update writes a different

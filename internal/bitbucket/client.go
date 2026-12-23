@@ -31,6 +31,7 @@ type PullRequest struct {
 	URL              string
 	State            string
 	SourceCommitHash string
+	BaseBranch       string
 }
 
 type CommitStatus struct {
@@ -114,7 +115,7 @@ func parseRepoPath(path string) (RepoRef, error) {
 	return RepoRef{Workspace: parts[0], RepoSlug: parts[1]}, nil
 }
 
-func (c *Client) FindOpenPRBySourceBranch(ctx context.Context, repo RepoRef, branch, destBranch string) (*PullRequest, error) {
+func (c *Client) listOpenPRsBySourceBranch(ctx context.Context, repo RepoRef, branch, destBranch string) ([]bitbucketPullRequest, error) {
 	query := url.Values{}
 	clauses := []string{
 		fmt.Sprintf(`source.branch.name=%q`, branch),
@@ -135,9 +136,6 @@ func (c *Client) FindOpenPRBySourceBranch(ctx context.Context, repo RepoRef, bra
 	if response == nil || response.Values == nil {
 		return nil, fmt.Errorf("decode Bitbucket PR list: expected values array")
 	}
-	if len(response.Values) == 0 {
-		return nil, nil
-	}
 	for i := range response.Values {
 		candidate := &response.Values[i]
 		if candidate.ID <= 0 {
@@ -148,7 +146,7 @@ func (c *Client) FindOpenPRBySourceBranch(ctx context.Context, repo RepoRef, bra
 			return nil, fmt.Errorf("decode Bitbucket PR list: entry %d missing configured repository identity", i)
 		}
 	}
-	return response.Values[0].toPullRequest(), nil
+	return response.Values, nil
 }
 
 func (c *Client) CreatePR(ctx context.Context, repo RepoRef, sourceBranch, destBranch, title, body string, draft bool) (*PullRequest, error) {
@@ -337,6 +335,11 @@ type bitbucketPullRequest struct {
 			Hash string `json:"hash"`
 		} `json:"commit"`
 	} `json:"source"`
+	Destination struct {
+		Branch struct {
+			Name string `json:"name"`
+		} `json:"branch"`
+	} `json:"destination"`
 	Links struct {
 		HTML struct {
 			Href string `json:"href"`
@@ -350,6 +353,7 @@ func (pr bitbucketPullRequest) toPullRequest() *PullRequest {
 		URL:              strings.TrimSpace(pr.Links.HTML.Href),
 		State:            strings.TrimSpace(pr.State),
 		SourceCommitHash: strings.TrimSpace(pr.Source.Commit.Hash),
+		BaseBranch:       strings.TrimSpace(pr.Destination.Branch.Name),
 	}
 }
 

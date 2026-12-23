@@ -10,6 +10,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/testguidance"
@@ -18,7 +19,8 @@ import (
 
 // ReviewStep reviews the diff for bugs, security issues, and doc gaps.
 type ReviewStep struct {
-	now func() time.Time
+	now           func() time.Time
+	ReplayBaseSHA string
 }
 
 func (s *ReviewStep) Name() types.StepName { return types.StepReview }
@@ -29,10 +31,15 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 		return nil, err
 	}
 	ctx := sctx.Ctx
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, sctx.Repo.DefaultBranch)
-	if err != nil {
-		return nil, err
+	baseBranch := effectivePRBaseBranch(sctx)
+	baseSHA := s.ReplayBaseSHA
+	if baseSHA == "" {
+		baseSHA, _, err = resolveBranchBaseSHA(ctx, sctx, baseBranch)
+		if err != nil {
+			return nil, err
+		}
 	}
+	reviewBase := db.ReviewBase{Branch: baseBranch, SHA: baseSHA}
 	branch := sctx.Run.Branch
 	ignorePatterns := "none"
 	if len(sctx.Config.IgnorePatterns) > 0 {
@@ -142,7 +149,7 @@ Context:
 - base commit: %s
 - target commit: %s
 - review scope: %s
-- default branch: %s
+- base branch: %s
 - ignore patterns: %s
 
 Rules:
@@ -166,7 +173,7 @@ Previous review findings to address:
 			baseSHA,
 			sctx.Run.HeadSHA,
 			reviewScope,
-			sctx.Repo.DefaultBranch,
+			baseBranch,
 			ignorePatterns,
 			historySection,
 			previousFindings,
@@ -221,7 +228,7 @@ Previous review findings to address:
 		noChangeFindings.ReviewedPaths = nil
 		sctx.Shared.SetReviewRisk(noChangeFindings.RiskLevel)
 		findingsJSON, _ := json.Marshal(noChangeFindings)
-		return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
+		return approvedReviewOutcome(reviewTargetSHA, reviewBase, &pipeline.StepOutcome{
 			Findings:        string(findingsJSON),
 			ReviewablePaths: reviewable,
 			FixSummary:      fixSummary,
@@ -323,7 +330,7 @@ Context:
 - base commit: %s
 - target commit: %s
 - review scope: %s
-- default branch: %s
+- base branch: %s
 - ignore patterns: %s
 
 Task:
@@ -381,7 +388,7 @@ Risk assessment (after listing all findings):
 		baseSHA,
 		sctx.Run.HeadSHA,
 		reviewScope,
-		sctx.Repo.DefaultBranch,
+		baseBranch,
 		ignorePatterns,
 		historySection,
 		pathInstructions,
@@ -543,7 +550,7 @@ Risk assessment (after listing all findings):
 	}
 	findingsJSON, _ := json.Marshal(findings)
 
-	return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
+	return approvedReviewOutcome(reviewTargetSHA, reviewBase, &pipeline.StepOutcome{
 		NeedsApproval:     needsApproval,
 		AutoFixable:       len(findings.Items) > 0,
 		Findings:          string(findingsJSON),
@@ -683,12 +690,9 @@ Fix-round provenance:
 `, fromSHA, toSHA)
 }
 
-// approvedReviewOutcome captures the immutable commit examined by this full
-// review round. The executor persists it only if this outcome ultimately
-// completes the review step, so parked, failed, skipped, and superseded rounds
-// cannot gain or advance approval authority.
-func approvedReviewOutcome(reviewTargetSHA string, outcome *pipeline.StepOutcome) (*pipeline.StepOutcome, error) {
+func approvedReviewOutcome(reviewTargetSHA string, base db.ReviewBase, outcome *pipeline.StepOutcome) (*pipeline.StepOutcome, error) {
 	outcome.ReviewApprovedHeadSHA = reviewTargetSHA
+	outcome.ReviewBase = base
 	return outcome, nil
 }
 

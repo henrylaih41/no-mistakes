@@ -7,15 +7,19 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/agentcfg"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -175,6 +179,111 @@ func TestCapturePinsConfigurationFromSourceReview(t *testing.T) {
 	}
 }
 
+func TestCaptureAndReplayPreserveReviewBase(t *testing.T) {
+	ctx := context.Background()
+	p, sourceDB, source, repo, first := setupCapturedRun(t, ctx)
+	defer sourceDB.Close()
+	writeFile(t, filepath.Join(repo.WorkingPath, "change.txt"), "feature work\n")
+	mustGit(t, ctx, repo.WorkingPath, "add", "change.txt")
+	mustGit(t, ctx, repo.WorkingPath, "commit", "-m", "stack feature on integration")
+	mustGit(t, ctx, repo.WorkingPath, "push", "origin", source.Branch)
+	head := mustGit(t, ctx, repo.WorkingPath, "rev-parse", "HEAD")
+	main := db.ReviewBase{Branch: "main", SHA: source.BaseSHA}
+	integration := db.ReviewBase{Branch: "integration", SHA: source.HeadSHA}
+	for _, tc := range []struct {
+		name, configured, override string
+		recorded                   db.ReviewBase
+	}{
+		{"default", "", "", main},
+		{"configured", "integration", "", integration},
+		{"override", "main", "integration", integration},
+		{"override back to default", "integration", "main", main},
+		{"legacy", "integration", "", db.ReviewBase{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.recorded
+			if want.Branch == "" {
+				want = main
+			}
+			ref := "refs/heads/" + want.Branch
+			mustGit(t, ctx, p.RepoDir(repo.ID), "update-ref", ref, want.SHA)
+			run, err := sourceDB.InsertRunWithIntent(repo.ID, source.Branch, head, head, nil, tc.override)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPaths, wantLines := []string{"change.txt"}, 1
+			if want == main {
+				wantPaths, wantLines = append(wantPaths, "main.go"), 3
+			}
+			cfg := string(first.RepoConfigYAML) + "pr:\n  base_branch: " + tc.configured + "\n"
+			if tc.recorded.Branch == "" {
+				step, err := sourceDB.InsertStepResult(run.ID, types.StepReview)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := sourceDB.InsertReviewStepRoundWithProvenance(step.ID, 1, "initial", strPtr(`{"findings":[]}`), nil, head, head, main.SHA, first.GlobalConfigYAML, []byte(cfg), 0); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				repoConfig, err := config.LoadRepoFromBytes([]byte(cfg))
+				if err != nil {
+					t.Fatal(err)
+				}
+				global, err := config.LoadGlobalFromBytes(first.GlobalConfigYAML)
+				if err != nil {
+					t.Fatal(err)
+				}
+				merged := config.Merge(global, repoConfig)
+				merged.TrustedConfigSHA = main.SHA
+				if err := merged.EnableEvalProvenance(global, repoConfig); err != nil {
+					t.Fatal(err)
+				}
+				output, err := json.Marshal(types.Findings{Items: []types.Finding{}, ReviewedPaths: wantPaths, RiskLevel: "low", RiskRationale: "clean", RiskScope: "source-or-external"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reviewer := &fixedResultAgent{result: &agent.Result{Output: output}}
+				executor := pipeline.NewExecutor(sourceDB, p, merged, reviewer, []pipeline.Step{&steps.ReviewStep{}}, nil)
+				reviewCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				if err := executor.Execute(reviewCtx, run, repo, repo.WorkingPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustGit(t, ctx, p.RepoDir(repo.ID), "update-ref", ref, head)
+			store, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			cases, err := Capture(ctx, store, p, sourceDB, run.ID)
+			if err != nil || len(cases) != 1 {
+				t.Fatalf("capture = %#v, %v", cases, err)
+			}
+			c := cases[0]
+			if c.ReviewBaseBranch != tc.recorded.Branch || c.BaseSHA != want.SHA || c.TrustedConfigSHA != main.SHA || c.DefaultBranch != main.Branch {
+				t.Fatalf("captured review base = %#v, want %v with trusted main", c.Manifest, want)
+			}
+			var paths []string
+			if err := readJSON(filepath.Join(c.Dir, "original", "changed-files.json"), &paths); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(paths, wantPaths) || c.ChangedFiles != len(wantPaths) || c.ChangedLines != wantLines {
+				t.Fatalf("captured diff = %v, %d files, %d lines, want %v and %d lines", paths, c.ChangedFiles, c.ChangedLines, wantPaths, wantLines)
+			}
+			promptPath := installPromptRecordingClaude(t)
+			_, results, err := Replay(ctx, store, ReplayOptions{Set: "all", Candidate: Candidate{Agent: types.AgentClaude, Model: "test"}, Repeats: 1})
+			if err != nil || len(results) != 1 || results[0].Status != "completed" {
+				t.Fatalf("replay = %#v, %v", results, err)
+			}
+			prompt := mustReadFile(t, promptPath)
+			if !strings.Contains(prompt, "- base commit: "+want.SHA+"\n") || !strings.Contains(prompt, "- base branch: "+want.Branch+"\n") || strings.Contains(prompt, "review error paths") != (want == main) {
+				t.Fatalf("replay did not use %v and its matching path instructions", want)
+			}
+		})
+	}
+}
+
 func TestCapturePreservesFixRoundStartingHead(t *testing.T) {
 	ctx := context.Background()
 	p, sourceDB, run, repo, firstRound := setupCapturedRun(t, ctx)
@@ -191,7 +300,12 @@ func TestCapturePreservesFixRoundStartingHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	clean := `{"findings":[],"risk_level":"low","risk_rationale":"fixed","risk_scope":"source-or-external"}`
-	secondRound, err := sourceDB.InsertReviewStepRoundWithProvenance(steps[0].ID, 2, "auto_fix", &clean, nil, fixedSHA, stringValue(firstRound.ReviewedHeadSHA), stringValue(firstRound.TrustedConfigSHA), firstRound.GlobalConfigYAML, firstRound.RepoConfigYAML, 25)
+	secondRound, err := sourceDB.InsertRound(db.StepRound{
+		StepResultID: steps[0].ID, Round: 2, Trigger: "auto_fix", FindingsJSON: &clean,
+		ReviewedHeadSHA: &fixedSHA, StartingHeadSHA: firstRound.ReviewedHeadSHA,
+		ReviewBase:       db.ReviewBase{Branch: "integration", SHA: run.HeadSHA},
+		TrustedConfigSHA: firstRound.TrustedConfigSHA, GlobalConfigYAML: firstRound.GlobalConfigYAML, RepoConfigYAML: firstRound.RepoConfigYAML,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +320,9 @@ func TestCapturePreservesFixRoundStartingHead(t *testing.T) {
 	}
 	if len(cases) != 2 || cases[1].SourceRoundID != secondRound.ID || cases[1].StartingHeadSHA != stringValue(firstRound.ReviewedHeadSHA) || cases[1].ReviewedHeadSHA != fixedSHA {
 		t.Fatalf("captured fix-round provenance = %#v", cases)
+	}
+	if cases[0].BaseSHA != run.BaseSHA || cases[1].BaseSHA != run.HeadSHA || cases[1].ReviewBaseBranch != "integration" || cases[1].TrustedConfigSHA != run.BaseSHA {
+		t.Fatalf("capture mixed comparison bases across rounds: %#v", cases)
 	}
 }
 

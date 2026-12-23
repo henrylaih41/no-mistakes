@@ -170,11 +170,10 @@ func (s *CIStep) autoFixCI(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR
 	if pr != nil && strings.TrimSpace(pr.BaseBranch) != "" {
 		baseBranch = strings.TrimSpace(pr.BaseBranch)
 	}
-	baseSHA, err := resolveBranchBaseSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
+	baseSHA, rebaseBaseSHA, err := resolveBranchBaseSHA(ctx, sctx, baseBranch)
 	if err != nil {
 		return ciRepairResult{}, err
 	}
-	rebaseBaseSHA := resolveRunDefaultBranchTipSHA(ctx, sctx, sctx.Run.BaseSHA, baseBranch)
 	promptBaseSHA := baseSHA
 	if mergeConflict {
 		promptBaseSHA = rebaseBaseSHA
@@ -787,22 +786,22 @@ func (s *CIStep) publishRepair(sctx *pipeline.StepContext, headSHA string) (ciRe
 //
 // It is a no-op - not an error - when: the provider has no supported raw
 // content contract;
-// the branch is the configured PR base branch (the PR step never manages a
-// PR there either, see effectivePRBaseBranch); the SCM host is unavailable
+// the SCM host is unavailable
 // (matches the PR step's own skip semantics); or no PR exists yet for this
 // branch. It never mints an attestation for a PR that was not raised through
 // no-mistakes - restampPRAttestationWithSteps already enforces that. Any
 // other failure (PR discovery errors, or a discoverable PR whose write does
 // not settle) is wrapped in errAttestationWriteFailed and returned.
 func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*db.StepResult) error {
+	baseBranch, err := publicationBaseBranch(sctx)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
+	}
 	provider := resolvedProvider(sctx)
 	if !supportsPRTemplates(provider) {
 		return nil
 	}
 	branch := strings.TrimPrefix(sctx.Run.Branch, "refs/heads/")
-	if branch == effectivePRBaseBranch(sctx) {
-		return nil
-	}
 	host, reason := buildHost(sctx, provider)
 	if host == nil {
 		if sctx.Log != nil && strings.TrimSpace(reason) != "" {
@@ -820,14 +819,14 @@ func attestHeadBeforePush(sctx *pipeline.StepContext, headSHA string, steps []*d
 	if err != nil {
 		return fmt.Errorf("%w: find pull request: %v", errAttestationWriteFailed, err)
 	}
-	pr, err := bindExistingPR(sctx.Ctx, sctx, host, discovered)
+	pr, err := bindExistingPR(sctx.Ctx, sctx, host, discovered, baseBranch)
 	if err != nil {
 		return fmt.Errorf("%w: resolve pull request: %v", errAttestationWriteFailed, err)
 	}
-	if pr == nil {
+	if pr == nil || branch == baseBranch {
 		return nil
 	}
-	if err := restampPRAttestationWithSteps(sctx.Ctx, host, pr, headSHA, steps, sctx.Log, attestationPolicyFrom(sctx)); err != nil {
+	if err := restampPRAttestationWithSteps(sctx, host, pr, headSHA, steps); err != nil {
 		return fmt.Errorf("%w: %v", errAttestationWriteFailed, err)
 	}
 	return nil
@@ -848,7 +847,7 @@ func attestationPolicyFrom(sctx *pipeline.StepContext) pipelineAttestationPolicy
 // failed: missing-reader is not a settlement miss. All currently supported
 // providers have readers; this keeps the optional-interface fallback intact.
 func restampPRAttestation(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, logfn func(string)) error {
-	return restampPRAttestationWithSteps(ctx, host, pr, newHeadSHA, nil, logfn, pipelineAttestationPolicy{})
+	return restampPRAttestationWithSteps(&pipeline.StepContext{Ctx: ctx, Log: logfn}, host, pr, newHeadSHA, nil)
 }
 
 // restampPRAttestationWithSteps is restampPRAttestation with an explicit step
@@ -857,7 +856,9 @@ func restampPRAttestation(ctx context.Context, host scm.Host, pr *scm.PR, newHea
 // them outright. allow_test_command_override always comes from policy, never
 // from the previous attestation. See attestHeadBeforePush for why a caller
 // picks one steps argument over the other.
-func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.PR, newHeadSHA string, steps []*db.StepResult, logfn func(string), policy pipelineAttestationPolicy) error {
+func restampPRAttestationWithSteps(sctx *pipeline.StepContext, host scm.Host, pr *scm.PR, newHeadSHA string, steps []*db.StepResult) error {
+	ctx, logfn := sctx.Ctx, sctx.Log
+	policy := attestationPolicyFrom(sctx)
 	reader, ok := host.(scm.PRContentReader)
 	if !ok || pr == nil {
 		if logfn != nil && !ok {
@@ -868,8 +869,11 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 	const attempts = 3
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		content, err := reader.GetPRContent(ctx, pr)
+		content, err := readPublicationContent(ctx, reader, pr)
 		if err == nil {
+			if err := requireOverrideTarget(sctx, pr); err != nil {
+				return err
+			}
 			updated, rebound, rebindErr := rebindOwnedPRAttestation(content.Body, newHeadSHA, steps, policy)
 			if rebindErr != nil {
 				return fmt.Errorf("rebind PR appendix: %w", rebindErr)
@@ -889,7 +893,7 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 			// marker-only edit. Confirm that the body is still the version we
 			// prepared before writing it. If someone edited it meanwhile, retry
 			// from their version instead of overwriting their changes.
-			latest, readErr := reader.GetPRContent(ctx, pr)
+			latest, readErr := readPublicationContent(ctx, reader, pr)
 			switch {
 			case readErr != nil:
 				err = readErr
@@ -898,7 +902,7 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 			default:
 				// Do not send title: a body-only write leaves a concurrent title
 				// edit untouched.
-				_, err = host.UpdatePR(ctx, pr, scm.PRContent{Body: updated})
+				_, err = updatePublication(ctx, host, pr, scm.PRContent{Body: updated})
 			}
 		}
 		if err == nil {
@@ -906,6 +910,9 @@ func restampPRAttestationWithSteps(ctx context.Context, host scm.Host, pr *scm.P
 				logfn(fmt.Sprintf("rebound pipeline attestation to %s", shortObjectID(newHeadSHA)))
 			}
 			return nil
+		}
+		if isPublicationRefusal(err) {
+			return err
 		}
 		lastErr = err
 		if ctx.Err() != nil {
