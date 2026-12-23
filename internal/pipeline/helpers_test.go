@@ -223,6 +223,13 @@ func waitForStepStatus(t *testing.T, database *db.DB, runID string, stepName typ
 // failed wait was the lint.log leak in TestExecutor_AutoFixRespectsMaxAttempts.
 func startExecutor(t *testing.T, exec *Executor, run *db.Run, repo *db.Repo, workDir string) (<-chan error, context.CancelFunc) {
 	t.Helper()
+	return startExecutorCall(t, func(ctx context.Context) error {
+		return exec.Execute(ctx, run, repo, workDir)
+	})
+}
+
+func startExecutorCall(t *testing.T, call func(context.Context) error) (<-chan error, context.CancelFunc) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	var finished atomic.Bool
@@ -238,7 +245,7 @@ func startExecutor(t *testing.T, exec *Executor, run *db.Run, repo *db.Repo, wor
 		}
 	})
 	go func() {
-		err := exec.Execute(ctx, run, repo, workDir)
+		err := call(ctx)
 		finished.Store(true)
 		done <- err
 	}()

@@ -290,6 +290,26 @@ func TestProofLaunchReceiptPushCrashWindowConcurrentClaimsAndImmutableReplay(t *
 	logLaunchEvidence(t, "persisted-base", *stored.PRBaseBranch)
 }
 
+func TestInvalidSkipDoesNotSupersedeActiveRun(t *testing.T) {
+	p, d := newRefreshRunFixture(t)
+	repo, err := d.InsertRepo(t.TempDir(), "origin", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := d.InsertRun(repo.ID, "feature", "head", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewRunManager(d, p, nil)
+	m.cancels[active.ID] = func(error) { t.Fatal("invalid skip cancelled the active run") }
+	for _, invalid := range []types.StepName{types.CustomGateStepName(types.StepReview, "policy"), "typo"} {
+		_, err := m.startRun(t.Context(), repo, active.Branch, "new", "head", "push", []types.StepName{types.StepPush, invalid}, "", "", false, "", nil)
+		if err == nil || !strings.Contains(err.Error(), string(invalid)) {
+			t.Fatalf("expected rejection naming %q, got %v", invalid, err)
+		}
+	}
+}
+
 func TestPushReceivedSkipStepsConfiguresExecutor(t *testing.T) {
 	review := &mockPassStep{name: types.StepReview}
 	testStep := &mockPassStep{name: types.StepTest}

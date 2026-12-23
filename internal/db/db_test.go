@@ -448,7 +448,7 @@ func TestOpenMigratesStepActivityColumns(t *testing.T) {
 	}
 	t.Cleanup(func() { d.Close() })
 
-	for _, column := range []string{"round_started_at", "last_activity_at", "last_activity", "agent_pid"} {
+	for _, column := range []string{"round_started_at", "last_activity_at", "last_activity", "agent_pid", "skip_requested"} {
 		if !hasColumn(t, d, "step_results", column) {
 			t.Fatalf("expected migrated column %q", column)
 		}

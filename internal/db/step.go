@@ -40,6 +40,20 @@ type StepResult struct {
 	// SkipReason records an automatic PR/CI skip, distinct from an explicit
 	// per-run skip. Legacy rows have no recorded reason.
 	SkipReason *string
+	// The launch request stays fixed even when revalidation resets Status.
+	skipRequested *bool
+}
+
+// RequestedSkip refuses a missing decision or one that conflicts with the
+// recorded execution. Only core steps accept a skip at launch.
+func (s *StepResult) RequestedSkip() (bool, error) {
+	if s.skipRequested == nil {
+		return false, fmt.Errorf("missing or invalid skip request for %s", s.StepName)
+	}
+	if *s.skipRequested && (!types.IsCoreStepName(s.StepName) || (s.Status != types.StepStatusPending && s.Status != types.StepStatusSkipped)) {
+		return false, fmt.Errorf("invalid skip request for %s in state %s", s.StepName, s.Status)
+	}
+	return *s.skipRequested, nil
 }
 
 const stepResultColumns = `id, run_id, step_name, step_order, status, exit_code, duration_ms, log_path, findings_json, error, started_at, completed_at, last_activity_at, last_activity, agent_pid, auto_fix_limit`
@@ -71,21 +85,38 @@ func (d *DB) readableStepResultColumns() string {
 	} else {
 		columns += ", NULL AS approval_reason"
 	}
+	if d.hasColumn("step_results", "skip_requested") {
+		// SQLite also accepts text in an INTEGER column. Only the two
+		// recorded integers are decisions, even if Go could parse the text.
+		columns += ", CASE WHEN skip_requested IN (0, 1) THEN skip_requested END"
+	} else {
+		columns += ", NULL AS skip_requested"
+	}
 	return columns
 }
 
 // InsertStepResult creates a new step result record.
 func (d *DB) InsertStepResult(runID string, stepName types.StepName) (*StepResult, error) {
+	return d.InsertStepResultWithSkip(runID, stepName, false)
+}
+
+// InsertStepResultWithSkip records the decision with the pending step,
+// before the executor can park at an earlier gate.
+func (d *DB) InsertStepResultWithSkip(runID string, stepName types.StepName, skip bool) (*StepResult, error) {
 	s := &StepResult{
-		ID:        newID(),
-		RunID:     runID,
-		StepName:  stepName,
-		StepOrder: stepName.Order(),
-		Status:    types.StepStatusPending,
+		ID:            newID(),
+		RunID:         runID,
+		StepName:      stepName,
+		StepOrder:     stepName.Order(),
+		Status:        types.StepStatusPending,
+		skipRequested: &skip,
+	}
+	if _, err := s.RequestedSkip(); err != nil {
+		return nil, err
 	}
 	_, err := d.sql.Exec(
-		`INSERT INTO step_results (id, run_id, step_name, step_order, status) VALUES (?, ?, ?, ?, ?)`,
-		s.ID, s.RunID, s.StepName, s.StepOrder, s.Status,
+		`INSERT INTO step_results (id, run_id, step_name, step_order, status, skip_requested) VALUES (?, ?, ?, ?, ?, ?)`,
+		s.ID, s.RunID, s.StepName, s.StepOrder, s.Status, skip,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert step result: %w", err)
@@ -93,12 +124,18 @@ func (d *DB) InsertStepResult(runID string, stepName types.StepName) (*StepResul
 	return s, nil
 }
 
+func (s *StepResult) scan(row scanner) error {
+	return row.Scan(
+		&s.ID, &s.RunID, &s.StepName, &s.StepOrder, &s.Status, &s.ExitCode, &s.DurationMS, &s.LogPath,
+		&s.FindingsJSON, &s.Error, &s.StartedAt, &s.CompletedAt, &s.LastActivityAt, &s.LastActivity,
+		&s.AgentPID, &s.AutoFixLimit, &s.RoundStartedAt, &s.OverrideReason, &s.SkipReason, &s.ApprovalReason, &s.skipRequested,
+	)
+}
+
 // GetStepResult returns a step result by ID.
 func (d *DB) GetStepResult(id string) (*StepResult, error) {
 	s := &StepResult{}
-	err := d.sql.QueryRow(
-		`SELECT `+d.readableStepResultColumns()+` FROM step_results WHERE id = ?`, id,
-	).Scan(&s.ID, &s.RunID, &s.StepName, &s.StepOrder, &s.Status, &s.ExitCode, &s.DurationMS, &s.LogPath, &s.FindingsJSON, &s.Error, &s.StartedAt, &s.CompletedAt, &s.LastActivityAt, &s.LastActivity, &s.AgentPID, &s.AutoFixLimit, &s.RoundStartedAt, &s.OverrideReason, &s.SkipReason, &s.ApprovalReason)
+	err := s.scan(d.sql.QueryRow(`SELECT `+d.readableStepResultColumns()+` FROM step_results WHERE id = ?`, id))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -128,7 +165,7 @@ func (d *DB) GetStepsByRun(runID string) ([]*StepResult, error) {
 	var steps []*StepResult
 	for rows.Next() {
 		s := &StepResult{}
-		if err := rows.Scan(&s.ID, &s.RunID, &s.StepName, &s.StepOrder, &s.Status, &s.ExitCode, &s.DurationMS, &s.LogPath, &s.FindingsJSON, &s.Error, &s.StartedAt, &s.CompletedAt, &s.LastActivityAt, &s.LastActivity, &s.AgentPID, &s.AutoFixLimit, &s.RoundStartedAt, &s.OverrideReason, &s.SkipReason, &s.ApprovalReason); err != nil {
+		if err := s.scan(rows); err != nil {
 			return nil, fmt.Errorf("scan step result: %w", err)
 		}
 		steps = append(steps, s)

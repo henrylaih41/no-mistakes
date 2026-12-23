@@ -503,11 +503,16 @@ func TestRecoverOnStartup_ResumesParkedRun(t *testing.T) {
 	if err := d.UpsertRunAgentSession(run.ID, string(pipeline.SessionRoleReviewer), "codex", "legacy-reviewer-session"); err != nil {
 		t.Fatal(err)
 	}
+	push := &mockPassStep{name: types.StepPush}
+	pending, err := d.InsertStepResultWithSkip(run.ID, types.StepPush, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- RunWithOptions(p, d, func() []pipeline.Step {
-			return []pipeline.Step{&mockApprovalStep{name: types.StepReview}}
+			return []pipeline.Step{&mockApprovalStep{name: types.StepReview}, push}
 		})
 	}()
 	defer func() {
@@ -566,6 +571,10 @@ func TestRecoverOnStartup_ResumesParkedRun(t *testing.T) {
 	}
 	if completed.ReviewApprovedHeadSHA == nil || *completed.ReviewApprovedHeadSHA != headSHA {
 		t.Fatalf("recovered review approval = %#v, want %s", completed.ReviewApprovedHeadSHA, headSHA)
+	}
+	result, err := d.GetStepResult(pending.ID)
+	if err != nil || result == nil || result.Status != types.StepStatusSkipped || push.execCnt.Load() != 0 {
+		t.Fatalf("recovered push = %+v, executions = %d, error = %v", result, push.execCnt.Load(), err)
 	}
 	// The executor marks the run terminal before its owner goroutine performs
 	// worktree cleanup. Wait for that cleanup rather than assuming it completed
