@@ -229,12 +229,13 @@ func TestRestampPRAttestation_RebindsExistingAndSkipsMissing(t *testing.T) {
 	t.Parallel()
 	originalHead := testPipelineHeadSHA
 	repairHead := strings.Repeat("cd", 20)
-	pr := &scm.PR{Number: "42", URL: "https://github.com/test/repo/pull/42"}
+	fixture := scm.PR{Number: "42", URL: "https://github.com/test/repo/pull/42"}
 
 	t.Run("existing_attestation_is_rebound", func(t *testing.T) {
 		t.Parallel()
+		pr := fixture
 		host := &attestationTestHost{title: "fix: ci", body: compliantPipelineBody(t, originalHead)}
-		if err := restampPRAttestation(context.Background(), host, pr, repairHead, nil); err != nil {
+		if err := restampPRAttestation(context.Background(), host, &pr, repairHead, nil); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 1 {
@@ -248,7 +249,7 @@ func TestRestampPRAttestation_RebindsExistingAndSkipsMissing(t *testing.T) {
 		}
 
 		secondHead := strings.Repeat("ef", 20)
-		if err := restampPRAttestation(context.Background(), host, pr, secondHead, nil); err != nil {
+		if err := restampPRAttestation(context.Background(), host, &pr, secondHead, nil); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 2 {
@@ -267,9 +268,10 @@ func TestRestampPRAttestation_RebindsExistingAndSkipsMissing(t *testing.T) {
 
 	t.Run("missing_attestation_is_not_invented", func(t *testing.T) {
 		t.Parallel()
+		pr := fixture
 		const foreign = "a regular pull request with no pipeline section"
 		host := &attestationTestHost{title: "feat: hand rolled", body: foreign}
-		if err := restampPRAttestation(context.Background(), host, pr, repairHead, nil); err != nil {
+		if err := restampPRAttestation(context.Background(), host, &pr, repairHead, nil); err != nil {
 			t.Fatal(err)
 		}
 		if host.updates != 0 {
